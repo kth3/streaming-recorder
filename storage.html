@@ -1,0 +1,7 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><title>녹화 저장소 관리</title>
+<link rel="stylesheet" href="recorder.css"><style>body{width:auto;max-width:900px;max-height:none;margin:auto}#sessions section p{overflow-wrap:anywhere}button{margin-right:8px;margin-bottom:8px}#status{min-height:24px}</style>
+<main><h1>녹화 저장소 관리</h1><p>자동 삭제하지 않습니다. 목록에서 필요 없는 녹화의 <strong>내부 영구 삭제</strong>를 누르고 확인하면 삭제합니다. 외부 파일 선택이나 일치 검사는 필요하지 않습니다.</p>
+<p><strong>저장</strong>·<strong>다시 저장</strong>은 내부 원본을 다시 병합해 지정한 위치로 내보냅니다. 지정 폴더에 이전 시도가 온전히 저장한 파트는 다시 만들지 않습니다(기본 다운로드 폴더는 항상 새로 내려받음). 실패했거나 브라우저 종료로 중단된 녹화도 여기서 꺼낼 수 있습니다.</p>
+<p>테스트 녹화·실패 녹화·다른 기기로 옮긴 녹화도 직접 삭제할 수 있습니다. 외부 영상 파일은 삭제하지 않습니다. 내부 원본·병합본은 휴지통 없이 영구 삭제하므로 복구·재저장할 수 없습니다. 녹화·저장 중에는 삭제할 수 없습니다.</p>
+<button id="refresh">목록 새로고침</button><p id="summary"></p><p id="status" role="status" aria-live="polite"></p><div id="sessions"></div></main>
+<script type="module" src="storage.js"></script></html>
