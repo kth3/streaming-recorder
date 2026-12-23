@@ -25,7 +25,14 @@
   function prune(){for(const g of [...groups.values()])if(g.closed)forget(g);}
   function group(source) {
     let g=sources.get(source);
-    if(!g){g={id:String(++serial),tracks:[]};sources.set(source,g);if(window.MediaSource&&source instanceof MediaSource)listen.call(source,'sourceclose',()=>{g.tracks=[];forget(g);});}
+    // Closing a MediaSource empties it. If the page opens the same one again that is a new playback: it gets its own group, so
+    // it is saved after whatever played in between, and a recording of the old group goes on with it.
+    if(!g||g.ended){
+      const old=g,closed=()=>{g.ended=true;g.tracks=[];forget(g);};
+      g={id:String(++serial),tracks:[],url:old?.url};sources.set(source,g);groups.set(g.id,g);
+      if(window.MediaSource&&source instanceof MediaSource)listen.call(source,'sourceclose',closed,{once:true});
+      if(old&&session?.group===old.id){session={...session,group:g.id};prune();}
+    }
     if(!groups.has(g.id))groups.set(g.id,g);
     return g;
   }
@@ -53,29 +60,26 @@
     }
     return false;
   }
-  // The player adds timestampOffset to every timestamp it is fed, which the stored bytes do not show. One stored file
-  // therefore holds one offset: a real change starts a new version. Jitter is ignored, and a player that moves the offset with
-  // every segment stops splitting after a while; the merge then falls back to repairing the overlaps.
-  const offsetJitter=0.05,maxSplits=200;
-  function restart(t){t.started=false;t.offset=null;}
-  function deliver(t,bytes,header,offset,owner) {
-    if(!header||bytes.length>header.length){
-      if(t.offset!==null&&Math.abs(offset-t.offset)>offsetJitter&&t.splits<maxSplits){t.splits++;t.version++;restart(t);}
-      t.offset??=offset;
+  // A version is one init segment plus the media appended after it, stored as one file with its init written once per session.
+  const newVersion=(number,mime,header)=>({number,mime,init:header,session:null});
+  function deliver(t,version,bytes,header,offset,owner) {
+    if(version.session!==owner.id){
+      if(!header&&!version.init){fail('초기화 데이터가 없음. 영상 탭을 새로고침한 뒤 다시 시작해줘.',owner);return;}
+      version.session=owner.id;if(!header)emit(t,version,version.init,owner,offset);
     }
-    if(!t.started&&!header)emit(t,t.init.slice(),owner);
-    t.started=true;emit(t,bytes,owner);
+    emit(t,version,bytes,owner,offset);
   }
-  function emit(track,bytes,owner) {
-    const identity=track.id+'-'+track.version,mime=track.mime,source=track.group,shift=track.offset||0;
+  // offset is SourceBuffer.timestampOffset: the player adds it to every timestamp, which the stored bytes do not show.
+  function emit(track,version,bytes,owner,offset) {
+    const identity=track.id+'-'+version.number,mime=version.mime,source=track.group;
     if(aborted.has(owner.id))return;
     // The backlog limit protects a live recording; a stopped session drains what the player already appended.
     if(session?.id===owner.id&&pending+bytes.length>64*1048576) {fail('디스크 전달 지연으로 녹화를 중단함.',owner);return;}
     pending+=bytes.length;
     queue=queue.then(async()=>{
-      for(let offset=0;offset<bytes.length;offset+=196608) {
+      for(let start=0;start<bytes.length;start+=196608) {
         if(aborted.has(owner.id))return;
-        const part=bytes.subarray(offset,offset+196608);let text='';
+        const part=bytes.subarray(start,start+196608);let text='';
         for(let i=0;i<part.length;i+=8192) text+=String.fromCharCode(...part.subarray(i,i+8192));
         const id=crypto.randomUUID();
         // While stopping, one lost part is noted and the remaining parts still go out.
@@ -87,67 +91,79 @@
             event.data.error?reject(new Error(event.data.error)):resolve();
           }
           window.addEventListener('message',ack);
-          send({kind:'chunk',session:owner,id,track:identity,group:source,mime,offset:shift,data:btoa(text)});
+          send({kind:'chunk',session:owner,id,track:identity,group:source,mime,offset,data:btoa(text)});
         });}catch(error){if(owner.id!==stopping)throw error;fail(error.message,owner);}
       }
     }).catch(error=>fail(error.message,owner)).finally(()=>{pending-=bytes.length;});
   }
+  // The end of one append, in the order the page made them: only an accepted init starts a new version, and a changeType made
+  // while the append was still being reported applies after it.
+  function settle(t,{bytes,header,mime,offset,owner,rejected,retype}) {
+    let receiver=null;
+    try{
+      if(!rejected){
+        if(header)t.version=newVersion(t.version.number+1,mime,header);
+        // Data of a session that was given up meanwhile goes to the one now recording this group.
+        receiver=owner&&!aborted.has(owner.id)?owner:session&&session.group===t.group?session:null;
+        if(bytes&&receiver)deliver(t,t.version,bytes,header,offset,receiver);
+        else if(bytes&&/^audio\//i.test(mime)){
+          if(header){t.cached=[];t.cachedBytes=0;}
+          const payload=header?bytes.slice(header.length):bytes;
+          if(payload.length){t.cached.push({version:t.version,payload,offset});t.cachedBytes+=payload.length;while(t.cachedBytes>16*1048576)t.cachedBytes-=t.cached.shift().payload.length;}
+        }
+      }
+    }catch(error){if(receiver)fail('수신 데이터 처리 실패: '+error.message,receiver);}
+    finally{if(bytes)draining--;if(retype)changed(t,retype);}
+  }
+  function changed(t,mime){t.version=newVersion(t.version.number+1,mime,null);t.cached=[];t.cachedBytes=0;}
+  // Events do not name their append, and the page may start the next one (after abort(), or at 'update') before the last events
+  // of the previous one arrive. Each append begins with updatestart and ends with updateend, so they are matched in order;
+  // the same events of remove() find no append started and are ignored.
+  function watch(buffer,t) {
+    const running=()=>t.appends[0]?.started?t.appends[0]:null,reject=()=>{const append=running();if(append)append.rejected=true;};
+    // Capture listeners run before the page's own, which often append the next segment right away.
+    const on=(type,listener)=>buffer.addEventListener(type,listener,true);
+    on('updatestart',()=>{if(t.appends[0])t.appends[0].started=true;});on('error',reject);on('abort',reject);
+    // In 'sequence' mode the browser sets the offset from the data: it is read here, before the page can prepare the next append.
+    on('update',()=>{const append=running();if(append?.sequence)append.offset=offsetOf(buffer);});
+    on('updateend',()=>{if(running())settle(t,t.appends.shift());});
+  }
+  const offsetOf=buffer=>Number.isFinite(buffer.timestampOffset)?buffer.timestampOffset:0;
   if(window.MediaSource && window.SourceBuffer) {
     const add=MediaSource.prototype.addSourceBuffer,append=SourceBuffer.prototype.appendBuffer;
     MediaSource.prototype.addSourceBuffer=function(mime) {
       const buffer=add.call(this,mime);
       if(/^(video|audio)\/(mp4|webm)\b/i.test(mime)) {
-        const g=group(this),t={id:String(++serial),mime,group:g.id,init:null,version:0,started:false,offset:null,splits:0,cached:[],cachedBytes:0};buffers.set(buffer,t);g.tracks.push(t);inventory();
+        const g=group(this),t={id:String(++serial),mime,group:g.id,version:newVersion(0,mime,null),appends:[],cached:[],cachedBytes:0};buffers.set(buffer,t);watch(buffer,t);g.tracks.push(t);inventory();
       }
       return buffer;
     };
     SourceBuffer.prototype.appendBuffer=function(data) {
       const t=buffers.get(this),g=t&&groups.get(t.group);if(!g) return append.call(this,data);
       const now=Date.now();g.lastReceived=now;if(!g.reported||now-g.reported>1000){g.reported=now;inventory();}
-      if(session&&player&&g.url&&(player.currentSrc===g.url||player.src===g.url)&&session.group!==g.id){session={...session,group:g.id};for(const track of g.tracks)restart(track);}
+      if(session&&player&&g.url&&(player.currentSrc===g.url||player.src===g.url)&&session.group!==g.id)session={...session,group:g.id};
       // Problems in another player's data (a preview, an ad) must not end the recording of this group.
       const mine=session&&session.group===t.group?session:null;
-      let bytes,header;const previous={init:t.init,version:t.version,started:t.started,offset:t.offset};
+      let bytes=null,header=null,protectedData=false;
       try {
         const view=ArrayBuffer.isView(data)?new Uint8Array(data.buffer,data.byteOffset,data.byteLength):new Uint8Array(data);
         header=init(view,t.mime);
-        if(/^audio\//i.test(t.mime))bytes=view.slice();
         if(header) {
           let text='';if(t.mime.includes('webm'))for(let i=0;i<header.length;i+=8192)text+=String.fromCharCode(...header.subarray(i,i+8192));
-          if(t.mime.includes('webm')?/pssh|tenc|encv|enca/.test(text):hasBox(header,['pssh','tenc','encv','enca'])){if(mine)fail('암호화 데이터는 녹화할 수 없음.',mine);return append.call(this,data);}
-          if(t.started){t.version++;restart(t);}t.init=header;
+          protectedData=t.mime.includes('webm')?/pssh|tenc|encv|enca/.test(text):hasBox(header,['pssh','tenc','encv','enca']);
         }
-        if(session && t.group===session.group) {
-          if(encrypted()) fail('암호화 영상은 녹화할 수 없음.');
-          else if(!t.init) fail('초기화 데이터가 없음. 영상 탭을 새로고침한 뒤 다시 시작해줘.');
-          else bytes=view.slice();
-        }
+        if(mine&&(protectedData||encrypted()))fail(protectedData?'암호화 데이터는 녹화할 수 없음.':'암호화 영상은 녹화할 수 없음.',mine);
+        if(!protectedData&&(session&&session.group===t.group||/^audio\//i.test(t.mime)))bytes=view.slice();
       } catch(error) {if(mine)fail('수신 데이터 처리 실패: '+error.message,mine);}
-      const owner=session&&session.group===t.group?session:null;let result;
-      try{result=append.call(this,data);}catch(error){if(header)Object.assign(t,previous);if(owner&&!['InvalidStateError','QuotaExceededError'].includes(error.name))fail('플레이어 데이터 입력 실패.',owner);throw error;}
-      if(!bytes) return result;
-      draining++;let rejected=false,offset=0;const reject=()=>{rejected=true;};
-      // Read once the append is done ('sequence' mode sets it meanwhile) but before the page's own handlers can move it on.
-      this.addEventListener('updateend',()=>{offset=Number.isFinite(this.timestampOffset)?this.timestampOffset:0;},{once:true,capture:true});
-      this.addEventListener('error',reject);this.addEventListener('abort',reject);
-      this.addEventListener('updateend',()=>{
-        this.removeEventListener('error',reject);this.removeEventListener('abort',reject);
-        if(rejected){if(header)Object.assign(t,previous);}
-        else {
-          const receiver=owner||session&&session.group===t.group&&session;
-          if(receiver)deliver(t,bytes,header,offset,receiver);
-          else if(/^audio\//i.test(t.mime)){
-            if(header){t.cached=[];t.cachedBytes=0;}
-            const payload=header?bytes.slice(header.length):bytes;
-            if(payload.length){t.cached.push({payload,offset});t.cachedBytes+=payload.length;while(t.cachedBytes>16*1048576)t.cachedBytes-=t.cached.shift().payload.length;}
-          }
-        }
-        draining--;
-      },{once:true});return result;
+      const owner=session&&session.group===t.group?session:null,offset=offsetOf(this),sequence=this.mode==='sequence';
+      let result;
+      try{result=append.call(this,data);}catch(error){if(owner&&!['InvalidStateError','QuotaExceededError'].includes(error.name))fail('플레이어 데이터 입력 실패.',owner);throw error;}
+      t.appends.push({bytes,header:protectedData?null:header,mime:t.mime,offset,sequence,owner});if(bytes)draining++;
+      return result;
     };
     if(SourceBuffer.prototype.changeType) {
       const change=SourceBuffer.prototype.changeType;
-      SourceBuffer.prototype.changeType=function(mime) {const result=change.call(this,mime),t=buffers.get(this);if(t){t.version++;t.mime=mime;t.init=null;restart(t);t.cached=[];t.cachedBytes=0;inventory();}return result;};
+      SourceBuffer.prototype.changeType=function(mime) {const result=change.call(this,mime),t=buffers.get(this);if(t){const last=t.appends.at(-1);t.mime=mime;if(last)last.retype=mime;else changed(t,mime);inventory();}return result;};
     }
   }
   const create=URL.createObjectURL,revoke=URL.revokeObjectURL;
@@ -179,11 +195,12 @@
         aborted.add(session.id);session=null;prune();
       }
       if(!groups.has(m.group) || encrypted()){send({kind:'error',session:m.session,message:'선택한 재생 데이터를 수집할 수 없음.'});return;}
-      session={id:m.session.id,group:m.group};const g=groups.get(m.group);player=[...document.querySelectorAll('video,audio')].find(v=>g.url&&(v.currentSrc===g.url||v.src===g.url))||null;for(const t of g.tracks){restart(t);t.splits=0;}
-      for(const t of g.tracks)if(t.init&&t.cached?.length){for(const {payload,offset} of t.cached)deliver(t,payload,null,offset,session);t.cached=[];t.cachedBytes=0;}
+      session={id:m.session.id,group:m.group};const g=groups.get(m.group);player=[...document.querySelectorAll('video,audio')].find(v=>g.url&&(v.currentSrc===g.url||v.src===g.url))||null;
+      const starting=session;
+      for(const t of g.tracks)if(t.cached?.length){for(const {version,payload,offset} of t.cached)if(version.init)deliver(t,version,payload,null,offset,starting);t.cached=[];t.cachedBytes=0;}
       // A reader loop instead of for-await keeps Chrome 119-123 working (ReadableStream async iteration arrived in 124).
-      if(g.blob){const owner=session,track={...g.tracks[0],group:g.id,version:0},reader=g.blob.stream().getReader();
-        try{while(true){const {done,value}=await reader.read();if(done)break;if(session?.id!==owner.id){reader.cancel().catch(()=>{});break;}emit(track,value,owner);await queue;}}catch(error){fail(error.message,owner);}}
+      if(g.blob){const owner=session,track={...g.tracks[0],group:g.id},version=newVersion(0,track.mime,null),reader=g.blob.stream().getReader();
+        try{while(true){const {done,value}=await reader.read();if(done)break;if(session?.id!==owner.id){reader.cancel().catch(()=>{});break;}emit(track,version,value,owner,0);await queue;}}catch(error){fail(error.message,owner);}}
     }
     if(m.kind==='stop'){
       const owner=session;session=null;stopping=owner?.id??null;

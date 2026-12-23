@@ -70,12 +70,41 @@ class Directory{
     const state=JSON.parse(folder.files.get('state.json'));assert.equal(state.status,'terminal_failure');assert.match(state.error,/파일 닫기 실패/,'the close failure is journaled too');
     const again=await stuck({kind:'recover',id:'stuck'});assert(!again.error,again.error);assert.equal(again.result.status,'ready');
     assert(!(await stuck({kind:'start',session:{id:'next'}})).error,'a new recording starts');}
-  // The offset is stored per file as soon as it is known and handed to the merge; files from older versions have none.
-  {const offsetRoot=new Directory();let given;const w2=multi(offsetRoot,async(blobs,open,groups,onProgress,offsets)=>{given=[...offsets];return [{name:'saved.mp4'}];});
-    await w2({kind:'start',session:{id:'shift'}});await w2({...chunk('shift',[1]),offset:0});await w2({...chunk('shift',[2]),offset:12.5});await w2({...chunk('shift',[3]),track:'w'});
-    assert.equal(JSON.parse(offsetRoot.directories.get('shift').files.get('state.json')).tracks.v.offset,12.5);
-    await w2({kind:'finish',id:'shift'});assert.deepEqual(given,[12.5,0]);
-    const legacy=offsetRoot.directories.get('shift'),old=JSON.parse(legacy.files.get('state.json'));for(const track of Object.values(old.tracks))delete track.offset;legacy.files.set('state.json',Buffer.from(JSON.stringify(old)));
-    await w2({kind:'start',session:{id:'other'}});assert(!(await w2({kind:'recover',id:'shift'})).error);assert.deepEqual(given,[0,0]);}
-  console.log('PASS: a failed flush leaves recovery and new recordings working; timestamp offsets are stored and passed to the merge');
+  // Offset changes are stored with their file position as soon as they are known and handed to the merge.
+  {const offsetRoot=new Directory();let given;const w2=multi(offsetRoot,async(blobs,open,groups,onProgress,offsets)=>{given=structuredClone(offsets);return [{name:'saved.mp4'}];});
+    await w2({kind:'start',session:{id:'shift'}});for(const [bytes,offset] of [[[1,2],0],[[3],0],[[4],12.5],[[5],12.5],[[6],3]])await w2({...chunk('shift',bytes),offset});await w2({...chunk('shift',[7]),track:'w'});
+    assert.deepEqual(JSON.parse(offsetRoot.directories.get('shift').files.get('state.json')).tracks.v.offsets,[[0,0],[3,12.5],[5,3]]);
+    await w2({kind:'finish',id:'shift'});assert.deepEqual(given,[[[0,0],[3,12.5],[5,3]],[]]);
+    // Recordings of 1.0.9 have no offsets, those of the first 1.0.10 build have one per file.
+    const legacy=offsetRoot.directories.get('shift'),old=JSON.parse(legacy.files.get('state.json'));delete old.tracks.v.offsets;delete old.tracks.w.offsets;old.tracks.w.offset=4;legacy.files.set('state.json',Buffer.from(JSON.stringify(old)));
+    await w2({kind:'start',session:{id:'other'}});assert(!(await w2({kind:'recover',id:'shift'})).error);assert.deepEqual(given,[[],[[0,4]]]);}
+  // A track file that could not be created on a full disk must not make the recording unrecoverable, now or from older versions.
+  {const fullRoot=new Directory(),w3=worker(fullRoot);await w3({kind:'start',session:{id:'nofile'}});const folder=fullRoot.directories.get('nofile'),original=folder.getFileHandle.bind(folder);let full=true;
+    folder.getFileHandle=async(name,options)=>{if(name==='b.media'&&full&&options?.create)throw Object.assign(new Error('quota'),{name:'QuotaExceededError'});if(!folder.files.has(name)&&!options?.create)throw Object.assign(new Error('missing '+name),{name:'NotFoundError'});return original(name,options);};
+    await w3(chunk('nofile',[1,2]));assert.match((await w3({...chunk('nofile',[3]),track:'b'})).error,/디스크 공간 부족/);full=false;
+    assert(!JSON.parse(folder.files.get('state.json')).tracks.b,'only existing files are listed');const again=await w3({kind:'recover',id:'nofile'});assert(!again.error,again.error);
+    const broken=JSON.parse(folder.files.get('state.json'));broken.tracks.b={file:'b.media',mime:'audio/mp4',group:'1',bytes:0};folder.files.set('state.json',Buffer.from(JSON.stringify(broken)));
+    await w3({kind:'start',session:{id:'later'}});const older=await w3({kind:'recover',id:'nofile'});assert(!older.error,older.error);assert.equal(older.result.bytes,2);}
+  // The disk fills up at any single write of a chunk that changes the offset, and every write after it fails too. What was
+  // stored must stay recoverable, with every stored byte under its own offset.
+  for(let allowed=0,failures=0;;allowed++){
+    const diskRoot=new Directory();let given,blobs,left=Infinity;const w4=multi(diskRoot,async(files,open,groups,onProgress,offsets)=>{blobs=files;given=structuredClone(offsets);return [{name:'saved.mp4'}];});
+    await w4({kind:'start',session:{id:'quota'}});await w4({...chunk('quota',[1,2]),offset:0});
+    const folder=diskRoot.directories.get('quota'),original=folder.getFileHandle.bind(folder),quota=()=>{if(left--<=0)throw Object.assign(new Error('quota'),{name:'QuotaExceededError'});};
+    folder.getFileHandle=async(name,options)=>{const file=await original(name,options);return {...file,createSyncAccessHandle:async()=>{const handle=await file.createSyncAccessHandle();return {...handle,truncate:size=>handle.truncate(size),close:()=>handle.close(),flush:()=>handle.flush?.(),write:(...args)=>{quota();return handle.write(...args);}};}};};
+    left=allowed;const failed=await w4({...chunk('quota',[3]),track:'x',offset:12.5});left=Infinity;
+    if(!failed.error){assert(failures>=3,'every write was made to fail once');break;}failures++;
+    const again=await w4({kind:'recover',id:'quota'});assert(!again.error,`write ${allowed}: ${again.error}`);
+    assert.deepEqual([...Buffer.from(await blobs[0].arrayBuffer())],[1,2]);assert.deepEqual(given[0],[[0,0]]);if(blobs.length>1)assert.deepEqual(given[1],[[0,12.5]]);
+  }
+  // The same for an offset change in a file that already holds data: the change is on disk before the data is.
+  {const orderRoot=new Directory(),w5=worker(orderRoot);await w5({kind:'start',session:{id:'order'}});await w5({...chunk('order',[1,2]),offset:0});
+    const folder=orderRoot.directories.get('order'),original=folder.getFileHandle.bind(folder);folder.getFileHandle=async(name,options)=>{const file=await original(name,options);return /^state|^failures/.test(name)?{...file,createSyncAccessHandle:async()=>{throw Object.assign(new Error('quota'),{name:'QuotaExceededError'});}}:file;};
+    assert((await w5({...chunk('order',[3]),offset:12.5})).error);assert.deepEqual([...folder.files.get('v.media')],[1,2],'no data is stored under an offset that could not be written down');}
+  // A file that held data and is gone is an error, not an empty track.
+  {const goneRoot=new Directory(),w6=worker(goneRoot);await w6({kind:'start',session:{id:'lost'}});await w6(chunk('lost',[1,2]));await w6({...chunk('lost',[3]),track:'b'});await w6({kind:'finish',id:'lost'});
+    const folder=goneRoot.directories.get('lost'),original=folder.getFileHandle.bind(folder);folder.files.delete('b.media');folder.getFileHandle=async(name,options)=>{if(!folder.files.has(name)&&!options?.create)throw Object.assign(new Error('missing '+name),{name:'NotFoundError'});return original(name,options);};
+    assert.match((await w6({kind:'recover',id:'lost'})).error,/missing b\.media/);}
+  console.log('PASS: a disk that fills up at any write leaves the stored data recoverable with its offsets, a lost file is reported');
+  console.log('PASS: a failed flush leaves recovery and new recordings working; timestamp offsets are stored by position and passed to the merge; a file that was never created blocks nothing');
 })().catch(error=>{console.error(error);process.exitCode=1;});

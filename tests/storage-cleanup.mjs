@@ -26,6 +26,8 @@ assert.equal((await cleanupSaved(root,malformedId,{manual:true})).alreadyRemoved
 await assert.rejects(cleanupSaved(root,id,{activeId:id,manual:true}),/active recording/i);
 assert.equal((await root.getDirectoryHandle(id)).files.has('internal.mp4'),true);
 const item=(await inventory(root)).find(entry=>entry.id===id);assert.equal(item.outputs[0].name,'internal.mp4');assert.equal(item.verified,undefined);
+const spareId='123e4567-e89b-42d3-a456-426614174004',spare=await makeRecording(spareId);spare.files.set('state.next.json',spare.files.get('state.json'));spare.files.delete('state.json');(await spare.getFileHandle('state.json',{create:true})).data=Buffer.from('{cut');
+assert.equal((await inventory(root)).find(entry=>entry.id===spareId).title,'title '+spareId,'a state file cut off by a full disk is replaced by its spare copy');
 root.partialRemoval=true;await assert.rejects(cleanupSaved(root,partialId,{manual:true}),/partial removal/);assert(await root.getDirectoryHandle(partialId));
 const phases=await(await(await root.getFileHandle('cleanup-history.jsonl')).getFile()).text();assert.deepEqual(phases.trim().split('\n').map(line=>JSON.parse(line).phase),['pending','complete','pending','complete','pending','terminal_failure']);
 const removed=await cleanupSaved(root,id,{manual:true});assert.equal(removed.alreadyRemoved,false);assert.equal(removed.bytes,item.bytes);await assert.rejects(root.getDirectoryHandle(id),error=>error.name==='NotFoundError');

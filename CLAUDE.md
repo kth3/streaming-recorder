@@ -9,6 +9,6 @@ Chrome 확장. 탭의 스트리밍 영상·음성을 원본 압축 상태로 받
 - "실제 확인"은 테스트 통과가 아니라 실제 브라우저 녹화 파일로 확인한 것.
 
 ## 검증
-- node tests/automation.cjs · disk.cjs · bridge.cjs · offscreen.cjs · capture.cjs · filename.mjs · popup.mjs · storage-cleanup.mjs · storage-page.mjs · test_timestamp_repair.mjs
-  (타임스탬프 테스트는 work/tools/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe 필요)
+- node tests/automation.cjs · disk.cjs · bridge.cjs · offscreen.cjs · capture.cjs · filename.mjs · popup.mjs · storage-cleanup.mjs · storage-page.mjs · test_timestamp_repair.mjs · timeline.mjs
+  (타임스탬프·timeline 테스트는 work/tools/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe 필요)
 - 릴리스 zip: node tools/package.mjs → dist/streaming-recorder-<버전>.zip (원본 대조 검증 포함)

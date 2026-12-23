@@ -1,22 +1,32 @@
 // Loads the real capture.js and bridge.js into one mock page (shared window, MAIN and ISOLATED worlds merged).
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
-function page({failChunk,hangChunk,elements=[],maxSplits=200}={}){
+function page({failChunk,hangChunk,elements=[]}={}){
   const listeners=new Set(),docListeners={},sent=[];let runtimeListener;
   // The 30 s ack timeout becomes 300 ms (well above mock latency), so a chunk left waiting for an ack shows up within the test.
   const fastTimeout=(fn,ms,...a)=>setTimeout(fn,Math.max(0,(ms||0)/100),...a);
   const window={addEventListener:(t,fn)=>{if(t==='message')listeners.add(fn);},removeEventListener:(t,fn)=>{if(t==='message')listeners.delete(fn);},
     postMessage:data=>{const event={source:window,data:structuredClone(data)};setTimeout(()=>{for(const fn of [...listeners])fn(event);},0);}};
   const document={addEventListener:(t,fn)=>{(docListeners[t]??=[]).push(fn);},querySelectorAll:()=>elements};
-  class SourceBuffer{constructor(){this.l={};this.native=0;}addEventListener(t,fn){(this.l[t]??=[]).push(fn);}removeEventListener(t,fn){this.l[t]=(this.l[t]||[]).filter(f=>f!==fn);}
-    appendBuffer(){this.native++;setTimeout(()=>{const fns=this.l.updateend||[];this.l.updateend=[];for(const f of fns)f();},1);}}
+  // Like a browser: capture listeners first, then the page's in order; every append is reported by separate queued events,
+  // updatestart ... update (or abort), updateend, and may be followed by the next one before they arrive. hold keeps one running.
+  class SourceBuffer{constructor(){this.l=[];this.native=0;this.errors=[];this.updating=false;}
+    addEventListener(type,fn,options){this.l.push({type,fn,capture:options===true||!!options?.capture,once:!!options?.once});}
+    removeEventListener(type,fn,options){const capture=options===true||!!options?.capture,at=this.l.findIndex(e=>e.type===type&&e.fn===fn&&e.capture===capture);if(at>=0)this.l.splice(at,1);}
+    fire(type){const hit=this.l.filter(e=>e.type===type);for(const e of [...hit.filter(e=>e.capture),...hit.filter(e=>!e.capture)]){if(!this.l.includes(e))continue;if(e.once)this.l.splice(this.l.indexOf(e),1);try{e.fn.call(this);}catch(error){this.errors.push(error.message);}}}
+    queue(...types){for(const type of types)setTimeout(()=>this.fire(type),0);}
+    run(work){if(this.updating)throw Object.assign(new Error('updating'),{name:'InvalidStateError'});this.updating=true;this.queue('updatestart');
+      const operation=this.operation={},settle=()=>{if(this.operation!==operation||!this.updating)return;work?.();this.updating=false;this.queue('update','updateend');};if(this.hold)this.release=settle;else setTimeout(settle,1);}
+    appendBuffer(){this.native++;this.run(()=>this.beforeUpdate?.());}
+    remove(){this.run();}
+    abort(){if(this.updating){this.updating=false;this.queue('abort','updateend');}}
+    changeType(){if(this.updating)throw new Error('updating');}}
   class MediaSource extends EventTarget{addSourceBuffer(){return new SourceBuffer();}}
   const urls=new Map();let urlSerial=0;
   const URL={createObjectURL:object=>{const url='blob:page/'+(++urlSerial);urls.set(url,object);return url;},revokeObjectURL:url=>{urls.delete(url);}};
   const chrome={runtime:{id:'test',onMessage:{addListener:fn=>{runtimeListener=fn;}},sendMessage:async m=>{sent.push(m);if(m.kind==='chunk'&&hangChunk?.(m))return new Promise(()=>{});await new Promise(r=>setTimeout(r,2));if(m.kind==='chunk'&&failChunk?.(m))return {error:'녹화 세션 불일치.'};return {result:{}};}}};
   const context=vm.createContext({window,document,chrome,MediaSource,SourceBuffer,URL,Blob,EventTarget,Event,crypto,btoa,DataView,Uint8Array,ArrayBuffer,String,Promise,Date,console:{warn(){},error(){},log(){}},setTimeout:fastTimeout,clearTimeout});
   context.window.MediaSource=MediaSource;context.window.SourceBuffer=SourceBuffer;
-  const source=fs.readFileSync('capture.js','utf8');assert(source.includes('maxSplits=200'));
-  vm.runInContext(source.replace('maxSplits=200','maxSplits='+maxSplits),context);
+  vm.runInContext(fs.readFileSync('capture.js','utf8'),context);
   vm.runInContext(fs.readFileSync('bridge.js','utf8'),context);
   const start=(id,group)=>runtimeListener({target:'bridge',kind:'start',session:{id},group},{},()=>{});
   const stop=()=>runtimeListener({target:'bridge',kind:'stop'},{},()=>{});
@@ -83,21 +93,54 @@ const init=new Uint8Array([...box('ftyp',24),...box('moov',64)]);
     p.start('f2',group);await wait(5);sb.appendBuffer(new Uint8Array(500));await wait(300);
     const chunks=p.sent.slice(before).filter(m=>m.kind==='chunk');assert.deepEqual(chunks.map(m=>m.session),['f2','f2'],'init and data of the new session only');
     p.start('f2',group);await wait(5);sb.appendBuffer(new Uint8Array(500));await wait(50);assert.equal(p.sent.filter(m=>m.kind==='chunk'&&m.session==='f2').length,3,'a repeated start changes nothing');}
-  // 9. A changed timestampOffset starts a new file with its own init; jitter does not, and constant changes stop splitting.
-  {const p=page({maxSplits:3});await wait(5);const ms=new p.MediaSource(),sb=ms.addSourceBuffer('video/mp4');sb.timestampOffset=0;sb.appendBuffer(init);await wait(10);const group=p.lastInventory()[0].id;
-    p.start('o1',group);await wait(5);const feed=async(offset,bytes=new Uint8Array(500))=>{sb.timestampOffset=offset;sb.appendBuffer(bytes);await wait(8);};
-    const files=()=>{const found=new Map();for(const m of p.sent)if(m.kind==='chunk'&&m.session==='o1')found.set(m.track.split('-')[1],[...(found.get(m.track.split('-')[1])||[]),m.offset]);return [...found];};
-    await feed(10);await feed(10.02);await feed(40);await wait(400);
-    assert.deepEqual(files(),[['0',[10,10,10]],['1',[40,40]]],'init plus data per file, each with one offset');
-    // An init segment appended before the offset is set belongs to the data that follows it.
-    await feed(40,init);await feed(70);await wait(300);assert.deepEqual(files().at(-1),['2',[0,70]]);assert.equal(files().length,3);
-    for(let i=0;i<6;i++)await feed(100+i*2);await wait(600);
-    // The init already made one new file, so 1 earlier split and 2 more reach the cap of 3; everything after stays in the last file.
-    assert.deepEqual(files().slice(3),[['3',[100,100]],['4',[102,102,102,102,102,102]]],'splitting is capped and nothing is lost');assert(!p.sent.some(m=>m.kind==='capture-error'));}
+  // One file per init; every part carries the offset it was played with. stored() lists them as file:kind@offset.
+  const kind=m=>Buffer.from(m.data,'base64').toString('latin1',4,8)==='ftyp'?'init':'data';
+  const stored=(p,id)=>p.sent.filter(m=>m.kind==='chunk'&&m.session===id).map(m=>m.track.split('-')[1]+':'+kind(m)+'@'+m.offset);
+  const player=async(type='video/mp4')=>{const p=page();await wait(5);const ms=new p.MediaSource(),sb=ms.addSourceBuffer(type);sb.timestampOffset=0;sb.appendBuffer(init);await wait(30);return {p,ms,sb,group:p.lastInventory()[0].id};};
+  const media=()=>new Uint8Array(500);
+  // 9. Offset changes, small or large, never split a file.
+  {const {p,sb,group}=await player();p.start('o1',group);await wait(20);
+    for(const offset of [10,10.06,40]){sb.timestampOffset=offset;sb.appendBuffer(media());await wait(20);}
+    await wait(400);assert.deepEqual(stored(p,'o1'),['1:init@10','1:data@10','1:data@10.06','1:data@40']);}
   // 10. Audio cached before the recording keeps the offset each part was played with.
-  {const p=page();await wait(5);const ms=new p.MediaSource(),sb=ms.addSourceBuffer('audio/mp4');sb.appendBuffer(init);await wait(10);const group=p.lastInventory()[0].id;
-    for(const offset of [5,5,30]){sb.timestampOffset=offset;sb.appendBuffer(new Uint8Array(300));await wait(10);}
-    p.start('c1',group);await wait(400);assert.deepEqual(p.sent.filter(m=>m.kind==='chunk').map(m=>[m.track.split('-')[1],m.offset]),[['0',5],['0',5],['0',5],['1',30],['1',30]]);}
-  console.log('PASS: a stale session gives way to a new recording; timestampOffset changes split files, with jitter, late offsets, a cap and cached audio covered');
+  {const {p,sb,group}=await player('audio/mp4');for(const offset of [5,5,30]){sb.timestampOffset=offset;sb.appendBuffer(media());await wait(20);}
+    p.start('c1',group);await wait(400);assert.deepEqual(stored(p,'c1'),['1:init@5','1:data@5','1:data@5','1:data@30']);}
+  // 11. The page prepares the next append in its own handlers, registered long before: a new offset at 'update', a new init at
+  // 'updateend'. Neither may touch the data just played. In 'sequence' mode the browser sets the offset during the append.
+  {const {p,sb,group}=await player();p.start('u1',group);await wait(20);const offsets=[10,20],appends=[init,media()];
+    sb.addEventListener('update',()=>{if(offsets.length)sb.timestampOffset=offsets.shift();});
+    sb.addEventListener('updateend',()=>{if(appends.length)sb.appendBuffer(appends.shift());});
+    sb.appendBuffer(media());await wait(400);
+    assert.deepEqual(stored(p,'u1'),['1:init@0','1:data@0','2:init@10','2:data@20']);
+    const q=await player();q.sb.mode='sequence';q.p.start('q1',q.group);await wait(20);let browser=7;q.sb.beforeUpdate=()=>{q.sb.timestampOffset=browser;};
+    q.sb.addEventListener('update',()=>{q.sb.timestampOffset=99;});q.sb.appendBuffer(media());await wait(300);assert.deepEqual(stored(q.p,'q1'),['1:init@7','1:data@7']);}
+  // 12. changeType in the page's own handler neither loses the segment before it nor blocks the stop.
+  {const {p,sb,group}=await player();p.start('t1',group);await wait(20);let first=true;sb.addEventListener('updateend',()=>{if(first){first=false;sb.changeType('video/webm');}});
+    sb.appendBuffer(media());await wait(200);p.stop();await wait(300);assert.deepEqual(stored(p,'t1'),['1:init@0','1:data@0']);assert.deepEqual(sb.errors,[]);assert(p.sent.some(m=>m.kind==='stopped'&&m.session==='t1'));}
+  // 13. An append still running when a new recording takes over belongs to that recording, and its file starts with the init.
+  {const {p,sb,group}=await player();p.start('r1',group);await wait(20);sb.appendBuffer(media());await wait(100);sb.hold=true;sb.appendBuffer(media());p.start('r2',group);await wait(20);
+    sb.hold=false;sb.release();await wait(50);sb.appendBuffer(media());await wait(400);assert.deepEqual(stored(p,'r2'),['1:init@0','1:data@0','1:data@0']);}
+  // 14. The page starts the next append at 'update', before the previous 'updateend' arrives; each keeps its own offset. The
+  // same holds after remove(), which reports with the same events.
+  {const {p,sb,group}=await player();sb.mode='sequence';p.start('n1',group);await wait(20);const offsets=[4,8];sb.beforeUpdate=()=>{sb.timestampOffset=offsets.shift();};let next=true;
+    sb.addEventListener('update',()=>{if(next){next=false;sb.appendBuffer(media());}});sb.appendBuffer(media());await wait(300);assert.deepEqual(stored(p,'n1'),['1:init@4','1:data@4','1:data@8']);
+    const q=await player();q.sb.mode='sequence';q.p.start('n2',q.group);await wait(20);q.sb.beforeUpdate=()=>{q.sb.timestampOffset=6;};let once=true;
+    q.sb.addEventListener('update',()=>{if(once){once=false;q.sb.appendBuffer(media());}});q.sb.remove();await wait(300);assert.deepEqual(stored(q.p,'n2'),['1:init@6','1:data@6']);assert.deepEqual([...sb.errors,...q.sb.errors],[]);}
+  // 15. abort() and a new append right after it, as on a seek: only the aborted data is dropped, and an aborted init is not
+  // taken for the one the player still uses.
+  {const {p,sb,group}=await player();p.start('a1',group);await wait(20);sb.appendBuffer(media());await wait(50);
+    sb.appendBuffer(media());sb.abort();sb.timestampOffset=3;sb.appendBuffer(init);await wait(50);sb.appendBuffer(media());await wait(50);
+    sb.appendBuffer(init);sb.abort();sb.timestampOffset=5;sb.appendBuffer(media());await wait(50);p.stop();await wait(300);
+    assert.deepEqual(stored(p,'a1'),['1:init@0','1:data@0','2:init@3','2:data@3','2:data@5']);assert(p.sent.some(m=>m.kind==='stopped'&&m.session==='a1'),'nothing is left waiting');}
+  // 16. The same MediaSource opened again is a new playback: the running recording follows it, in a group of its own.
+  {const {p,ms,sb,group}=await player();p.start('g1',group);await wait(20);sb.appendBuffer(media());await wait(50);ms.dispatchEvent(new Event('sourceclose'));
+    const again=ms.addSourceBuffer('video/mp4');again.appendBuffer(init);await wait(20);again.appendBuffer(media());await wait(300);
+    const chunks=p.sent.filter(m=>m.kind==='chunk'&&m.session==='g1');assert.deepEqual(chunks.map(kind),['init','data','init','data']);
+    assert.equal(new Set(chunks.map(m=>m.group)).size,2,'each playback has its own group');assert.equal(p.lastInventory().length,1,'the closed one is gone');}
+  // 17. A MediaSource that was closed and opened again during a recording can be recorded again.
+  {const {p,ms,sb,group}=await player();p.start('m1',group);await wait(20);sb.appendBuffer(media());await wait(100);ms.dispatchEvent(new Event('sourceclose'));
+    const again=ms.addSourceBuffer('video/mp4');again.appendBuffer(init);await wait(50);p.start('m2',p.lastInventory()[0].id);await wait(20);again.appendBuffer(media());await wait(400);
+    assert(!p.sent.some(m=>m.kind==='capture-error'&&m.session==='m2'));assert.deepEqual(stored(p,'m2').map(s=>s.split('@')[0]),['1:init','1:data']);}
+  console.log('PASS: a stale session gives way to a new recording, running appends included; parts keep their timestampOffset, init and version whatever the page does in its own handlers, when it appends early or aborts; reopened MediaSources record again, as a new group');
   console.log('PASS: page-side failure ends only its session, stale transport errors spare the next session, closed/revoked groups are dropped, inventory capped at 64, blob path without async iteration, playing revoked Blobs kept, Blob cap, drain failures reported with the rest delivered, other players cannot end a recording');
 })().catch(error=>{console.error(error);process.exitCode=1;});

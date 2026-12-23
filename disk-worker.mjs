@@ -2,9 +2,19 @@ import {remux} from './mux.mjs';
 import {recordingName} from './filename.mjs';
 import {inventory,cleanupSaved} from './storage-cleanup.mjs';
 let root,folder,record,progress=null,handles=new Map(),lastJournalAt=0,lastJournalBytes=0;
+// Rewriting a file empties it first, and on a full disk the new text may not fit. The spare copy is written before state.json is
+// touched, so one of the two is always complete.
 async function writeState(targetFolder,targetRecord) {
-  const file=await targetFolder.getFileHandle('state.json',{create:true}),h=await file.createSyncAccessHandle();
-  const text=JSON.stringify(targetRecord),bytes=new TextEncoder().encode(text);try{h.truncate(0);let offset=0;while(offset<bytes.length){const count=h.write(bytes.subarray(offset),{at:offset});if(!count)throw new Error('상태 쓰기 중단.');offset+=count;}h.flush();}finally{h.close();}
+  const text=JSON.stringify(targetRecord);for(const name of ['state.next.json','state.json'])await rewrite(targetFolder,name,text);
+}
+async function readState(target) {
+  const read=async name=>(await (await target.getFileHandle(name)).getFile()).text();
+  for(const name of ['state.json','state.next.json'])try{return JSON.parse(await read(name));}catch{}
+  return JSON.parse((await read('failures.jsonl')).trim().split('\n').at(-1));
+}
+async function rewrite(targetFolder,name,text) {
+  const file=await targetFolder.getFileHandle(name,{create:true}),h=await file.createSyncAccessHandle(),bytes=new TextEncoder().encode(text);
+  try{h.truncate(0);let offset=0;while(offset<bytes.length){const count=h.write(bytes.subarray(offset),{at:offset});if(!count)throw new Error('상태 쓰기 중단.');offset+=count;}h.flush();}finally{h.close();}
   if(await (await file.getFile()).text()!==text)throw new Error('녹화 상태 저장 확인 실패.');
 }
 async function journal() {
@@ -25,7 +35,10 @@ async function closeHandles(){
 // A failed record is still journaled when one of its files cannot be closed cleanly.
 async function closeFailed(){try{await closeHandles();}catch(error){record.error+=' / 파일 닫기 실패: '+error.message;}}
 async function refreshByteCounts() {
-  let bytes=0;for(const track of Object.values(record.tracks)){track.bytes=(await (await folder.getFileHandle(track.file)).getFile()).size;bytes+=track.bytes;}record.bytes=bytes;
+  // Up to 1.0.9 a track was listed even when its file could not be created (full disk); such an entry holds nothing and must not
+  // block saving the others. Any other missing file is lost data and is reported.
+  const size=async track=>{try{return (await (await folder.getFileHandle(track.file)).getFile()).size;}catch(error){if(error?.name==='NotFoundError'&&!track.offsets&&!track.bytes)return 0;throw error;}};
+  let bytes=0;for(const track of Object.values(record.tracks)){track.bytes=await size(track);bytes+=track.bytes;}record.bytes=bytes;
 }
 // Before switching sessions, journal a still-recording record as failed so its files are unlocked and recoverable.
 async function retire(nextId) {
@@ -34,9 +47,7 @@ async function retire(nextId) {
 }
 async function load(id) {
   await retire(id);
-  const target=await root.getDirectoryHandle(id);let loaded;
-  try{loaded=JSON.parse(await (await (await target.getFileHandle('state.json')).getFile()).text());}
-  catch{loaded=JSON.parse((await (await (await target.getFileHandle('failures.jsonl')).getFile()).text()).trim().split('\n').at(-1));}
+  const target=await root.getDirectoryHandle(id),loaded=await readState(target);
   if(loaded?.id!==id)throw new Error('복구 대상 세션 불일치.');
   folder=target;record=loaded;
 }
@@ -55,7 +66,7 @@ async function operate(m) {
     folder=await root.getDirectoryHandle(m.session.id,{create:true});record={id:m.session.id,title:m.session.title||'',status:'recording',createdAt:m.session.createdAt||new Date().toISOString(),lastChunkAt:Date.now(),bytes:0,tracks:{},outputs:[]};await journal();return record;
   }
   if(m.kind==='mark-saved') {
-    const targetFolder=await root.getDirectoryHandle(m.id),file=await targetFolder.getFileHandle('state.json'),saved=JSON.parse(await (await file.getFile()).text());
+    const targetFolder=await root.getDirectoryHandle(m.id),saved=await readState(targetFolder);
     if(saved.id!==m.id)throw new Error('저장 상태의 세션 ID가 일치하지 않음.');
     if(['recording','stopping','finalizing','merging','saving'].includes(saved.status)||record?.id===m.id&&['recording','stopping','finalizing','merging','saving'].includes(record.status))throw new Error('진행 중인 녹화는 저장 완료 처리할 수 없음.');
     const next={...saved,status:'saved',savedAt:new Date().toISOString()};await writeState(targetFolder,next);
@@ -67,20 +78,22 @@ async function operate(m) {
     if(record?.id===m.session&&['finalizing','ready','saved'].includes(record.status))return {bytes:record.bytes,ignored:true};
     if(record?.id!==m.session||record.status!=='recording')throw new Error('녹화 세션이 활성 상태가 아님.');
     let track=record.tracks[m.track],newTrack=false;
-    if(!track){newTrack=true;track=record.tracks[m.track]={file:m.track+'.media',mime:m.mime,group:m.group,offset:0,bytes:0};const f=await folder.getFileHandle(track.file,{create:true});handles.set(m.track,await f.createSyncAccessHandle());}
-    // SourceBuffer.timestampOffset of everything in this file; capture starts a new file when it changes.
-    const moved=Number.isFinite(m.offset)&&m.offset!==track.offset;if(moved)track.offset=m.offset;
+    if(!track){newTrack=true;const added={file:m.track+'.media',mime:m.mime,group:m.group,offsets:[],bytes:0},f=await folder.getFileHandle(added.file,{create:true});handles.set(m.track,await f.createSyncAccessHandle());track=record.tracks[m.track]=added;}
+    // SourceBuffer.timestampOffset as [file position, seconds], one entry per change; the merge adds it to the timestamps.
+    const moved=Number.isFinite(m.offset)&&m.offset!==track.offsets.at(-1)?.[1];if(moved)track.offsets.push([track.bytes,m.offset]);
+    // Written down before the data: when the disk is full, no data is left whose track or offset is unknown.
+    if(newTrack||moved)await journal();
     const bytes=new Uint8Array(m.bytes),h=handles.get(m.track);let written=0;
     while(written<bytes.length){const count=h.write(bytes.subarray(written),{at:track.bytes+written});if(!count)throw new Error('디스크 쓰기가 진행되지 않음.');written+=count;}
     h.flush();track.bytes+=written;record.bytes+=written;record.lastChunkAt=Date.now();
-    if(newTrack||moved||Date.now()-lastJournalAt>=2000||record.bytes-lastJournalBytes>=16*1024*1024)await journal();return {bytes:record.bytes};
+    if(Date.now()-lastJournalAt>=2000||record.bytes-lastJournalBytes>=16*1024*1024)await journal();return {bytes:record.bytes};
   }
   if(m.kind==='fail'){if(record?.id!==m.id)await load(m.id);record.status='terminal_failure';record.error=m.message;await closeFailed();await journal();return record;}
   // finish falls back to the on-disk state when this worker lost the session (e.g. offscreen document recreated).
   if(m.kind==='recover'||(m.kind==='finish'&&record?.id!==m.id))await load(m.id);
   if(m.kind==='finish'||m.kind==='recover') {
     await closeHandles();await refreshByteCounts();record.status='finalizing';delete record.error;await journal();
-    const blobs=[],groups=[],offsets=[];for(const t of Object.values(record.tracks))if(t.bytes){blobs.push(await (await folder.getFileHandle(t.file)).getFile());groups.push(t.group);offsets.push(t.offset||0);}
+    const blobs=[],groups=[],offsets=[];for(const t of Object.values(record.tracks))if(t.bytes){blobs.push(await (await folder.getFileHandle(t.file)).getFile());groups.push(t.group);offsets.push(t.offsets||(t.offset?[[0,t.offset]]:[]));}
     const merging=record.id;progress={id:merging,phase:'scan',ratio:0};
     try{record.outputs=await remux(blobs,async(index,format)=>{
       const name=recordingName(record.title,record.createdAt,index,format);

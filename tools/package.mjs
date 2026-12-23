@@ -39,13 +39,11 @@ while(queue.length){
 const list=[...files].sort();
 for(const file of list)if(/^(tests|work|tools|dist)\//.test(file)||file==='CLAUDE.md')throw new Error('development file pulled into the package: '+file);
 
-// Warn about files git does not track: they would be missing from a checkout or archive of the repository.
-let untracked=[];
-try{const tracked=new Set(execFileSync('git',['ls-files','-z'],{cwd:root}).toString('utf8').split('\0'));untracked=list.filter(file=>!tracked.has(file));}catch{untracked=['(git not available)'];}
-// A package must match a commit, so nothing it contains may differ from HEAD.
-if(untracked[0]!=='(git not available)'){
-  const modified=execFileSync('git',['status','--porcelain','--untracked-files=no','--',...list],{cwd:root}).toString('utf8').trimEnd();
-  if(modified)throw new Error('uncommitted changes in packaged files, commit them first:\n'+modified);
+// A package must match a commit: every file in it has to be tracked by git and unchanged since HEAD.
+let git=true;try{execFileSync('git',['rev-parse','HEAD'],{cwd:root,stdio:'ignore'});}catch{git=false;}
+if(git){
+  const changed=execFileSync('git',['status','--porcelain','--untracked-files=all','--ignored','--',...list],{cwd:root}).toString('utf8').trimEnd();
+  if(changed)throw new Error('packaged files that are not committed, commit them first:\n'+changed);
 }
 
 const crcTable=Array.from({length:256},(_,n)=>{let c=n;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;return c>>>0;});
@@ -85,4 +83,4 @@ if(wrong.length)throw new Error('zip entry does not match its source: '+wrong.jo
 if([...written.keys()].join('\n')!==list.join('\n'))throw new Error('zip entries differ from the package list');
 console.log(`streaming-recorder ${version}: ${list.length} files, ${(zip.length/1048576).toFixed(2)} MiB -> ${path.relative(root,out)} (verified)`);
 for(const file of list)console.log('  '+file);
-if(untracked.length)console.log('WARNING: not tracked by git (missing from a checkout of the repository): '+untracked.join(', '));
+if(!git)console.log('WARNING: git is not available, so the files could not be compared with a commit');

@@ -33,7 +33,7 @@ export async function inventory(root) {
   const result = [];
   for await (const [id, directory] of root.entries()) {
     if (directory.kind !== 'directory' || !uuid.test(id)) continue;
-    const state = await jsonFile(directory, 'state.json');
+    const state = await jsonFile(directory, 'state.json') ?? await jsonFile(directory, 'state.next.json');
     const valid = validState(state, id);
     const outputs = valid ? await outputFiles(directory, state) : [];
     result.push({
