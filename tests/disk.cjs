@@ -60,4 +60,22 @@ class Directory{
     folder.getFileHandle=async(name,options)=>{const handle=await original(name,options);if(name!=='v.media')return handle;return {...handle,createSyncAccessHandle:async()=>({truncate(){},flush(){},close(){},write(){throw Object.assign(new Error('The operation failed because quota was exceeded.'),{name:'QuotaExceededError'});}})};};
     const failed=await full(chunk('full',[1]));assert.match(failed.error,/디스크 공간 부족/);assert.match(JSON.parse(folder.files.get('state.json')).error,/디스크 공간 부족/,'the stored failure names the full disk');}
   console.log('PASS: status reads bypass a running merge and carry in-memory merge progress; a full disk is reported as such');
+  // A file that cannot be flushed (full disk) must not leave closed handles behind and block everything that follows.
+  {const stuckRoot=new Directory(),stuck=worker(stuckRoot);await stuck({kind:'start',session:{id:'stuck'}});
+    const folder=stuckRoot.directories.get('stuck'),original=folder.getFileHandle.bind(folder);let broken=false;
+    folder.getFileHandle=async(name,options)=>{const file=await original(name,options);if(!name.endsWith('.media'))return file;
+      return {...file,createSyncAccessHandle:async()=>{const handle=await file.createSyncAccessHandle();return {...handle,close:()=>handle.close(),flush(){if(handle.closed)throw new Error('handle already closed');if(broken&&name==='a.media')throw new Error('flush failed');}};}};};
+    await stuck(chunk('stuck',[1]));await stuck({...chunk('stuck',[2]),track:'a'});broken=true;
+    assert.match((await stuck({...chunk('stuck',[3]),track:'a'})).error,/flush failed/);broken=false;
+    const state=JSON.parse(folder.files.get('state.json'));assert.equal(state.status,'terminal_failure');assert.match(state.error,/파일 닫기 실패/,'the close failure is journaled too');
+    const again=await stuck({kind:'recover',id:'stuck'});assert(!again.error,again.error);assert.equal(again.result.status,'ready');
+    assert(!(await stuck({kind:'start',session:{id:'next'}})).error,'a new recording starts');}
+  // The offset is stored per file as soon as it is known and handed to the merge; files from older versions have none.
+  {const offsetRoot=new Directory();let given;const w2=multi(offsetRoot,async(blobs,open,groups,onProgress,offsets)=>{given=[...offsets];return [{name:'saved.mp4'}];});
+    await w2({kind:'start',session:{id:'shift'}});await w2({...chunk('shift',[1]),offset:0});await w2({...chunk('shift',[2]),offset:12.5});await w2({...chunk('shift',[3]),track:'w'});
+    assert.equal(JSON.parse(offsetRoot.directories.get('shift').files.get('state.json')).tracks.v.offset,12.5);
+    await w2({kind:'finish',id:'shift'});assert.deepEqual(given,[12.5,0]);
+    const legacy=offsetRoot.directories.get('shift'),old=JSON.parse(legacy.files.get('state.json'));for(const track of Object.values(old.tracks))delete track.offset;legacy.files.set('state.json',Buffer.from(JSON.stringify(old)));
+    await w2({kind:'start',session:{id:'other'}});assert(!(await w2({kind:'recover',id:'shift'})).error);assert.deepEqual(given,[0,0]);}
+  console.log('PASS: a failed flush leaves recovery and new recordings working; timestamp offsets are stored and passed to the merge');
 })().catch(error=>{console.error(error);process.exitCode=1;});

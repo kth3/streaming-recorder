@@ -1,5 +1,16 @@
 # Streaming Recorder
 
+## 1.0.10: 디스크 부족 뒤 고착·시간축 전환 누락 수정
+
+- 디스크가 가득 차 파일을 닫지 못해도 내부 기록기가 잠기지 않습니다. 이전에는 공간을 비워도 재저장·새 녹화·내부 삭제가 확장을 다시 시작할 때까지 모두 실패할 수 있었습니다.
+- 광고 삽입이나 구간 전환처럼 플레이어가 `timestampOffset`으로 시간축을 옮기는 스트림을 재생 순서대로 저장합니다. 이전에는 새 구간 일부가 빠지거나 병합이 매번 실패할 수 있었습니다. 오프셋을 기록하지 않은 이전 버전의 녹화에는 적용되지 않습니다.
+- 뒤로가기로 복원된 탭에 끝난 녹화가 남아 있어도 새 녹화를 시작합니다. 이전에는 0 MiB로 멈출 수 있었습니다.
+- 한 파일에 음성 트랙이 여러 개(다국어 등)면 모두 저장합니다. 이전에는 마지막 트랙만 남았습니다.
+- 확장을 새로고침한 뒤 열려 있던 탭이 확장 오류 화면에 경고를 쌓지 않습니다. 그 탭은 새로고침해야 다시 녹화할 수 있습니다.
+- `node tools/package.mjs`는 커밋하지 않은 변경이 있거나, 같은 버전의 zip이 다른 내용으로 이미 있으면 중단합니다.
+
+검증: 1.0.9와 같은 테스트 전체.
+
 ## 1.0.9: 저장 고착 수정, PC 종료 기능 제거
 
 - PC 자동 종료 기능과 Windows 보조 프로그램(`native/`)을 제거했습니다. 자동 저장은 그대로 동작하며, 이전 버전에서 켠 PC 종료 설정은 무시합니다. 예전에 `install.ps1`로 등록했다면 `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.streaming_recorder.shutdown` 키는 지워도 됩니다.
@@ -19,11 +30,11 @@
 - 탐색 뒤 다시 받은 음성처럼 여러 버전이 겹치면 그 시점에 플레이어가 마지막으로 받은 버전을 씁니다. 음성 설정이 바뀌는 지점은 0.1초 안의 직전 키프레임에서 나눠 새 설정 음성을 잃지 않습니다.
 - 릴리스 zip: `node tools/package.mjs`가 확장이 실제로 쓰는 파일만 모아 `dist/streaming-recorder-<버전>.zip`을 만들고 내용을 원본과 대조합니다. git이 추적하지 않는 실행 파일이 있으면 경고합니다.
 
-검증: `node tests/automation.cjs`, `node tests/disk.cjs`, `node tests/bridge.cjs`, `node tests/offscreen.cjs`, `node tests/capture.cjs`, `node tests/filename.mjs`, `node tests/popup.mjs`, `node tests/storage-page.mjs`, `node tests/test_timestamp_repair.mjs`.
+검증: `node tests/automation.cjs`, `node tests/disk.cjs`, `node tests/bridge.cjs`, `node tests/offscreen.cjs`, `node tests/capture.cjs`, `node tests/filename.mjs`, `node tests/popup.mjs`, `node tests/storage-cleanup.mjs`, `node tests/storage-page.mjs`, `node tests/test_timestamp_repair.mjs`.
 
 ## 1.0.8: 내부 녹화 직접 삭제
 
-- 자동 삭제하지 않습니다. 팝업의 **용량 확인·녹화 삭제**에서 내부 사용 용량과 녹화별 목록을 확인하고, 원하는 녹화의 **내부 영구 삭제**를 누릅니다.
+- 자동 삭제하지 않습니다. 팝업의 **용량 확인·다시 저장·삭제**에서 내부 사용 용량과 녹화별 목록을 확인하고, 원하는 녹화의 **내부 영구 삭제**를 누릅니다.
 - 외부 파일을 선택하거나 내용을 대조할 필요가 없습니다. 테스트 녹화, 실패 녹화, 상태가 손상된 녹화도 사용자가 직접 삭제할 수 있습니다. 녹화·저장 중에는 삭제를 막습니다.
 - 삭제 전 녹화 제목·ID·용량과 영구 삭제 경고를 표시하며, 취소하면 삭제하지 않습니다. 선택한 세션의 내부 원본·병합본만 삭제하고 외부 영상 파일은 유지합니다. 휴지통을 거치지 않으며 삭제 후 복구·재저장할 수 없습니다. 삭제 성공·실패 기록은 별도 파일에 보존합니다.
 - 업데이트 전 진행 중인 녹화는 저장을 완료한 뒤 `chrome://extensions`에서 기존 확장을 새로고침합니다. 기존 확장을 제거하면 복구용 데이터가 사라질 수 있으므로 업데이트에는 새로고침을 사용합니다.

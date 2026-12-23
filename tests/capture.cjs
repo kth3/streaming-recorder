@@ -1,6 +1,6 @@
 // Loads the real capture.js and bridge.js into one mock page (shared window, MAIN and ISOLATED worlds merged).
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
-function page({failChunk,hangChunk,elements=[]}={}){
+function page({failChunk,hangChunk,elements=[],maxSplits=200}={}){
   const listeners=new Set(),docListeners={},sent=[];let runtimeListener;
   // The 30 s ack timeout becomes 300 ms (well above mock latency), so a chunk left waiting for an ack shows up within the test.
   const fastTimeout=(fn,ms,...a)=>setTimeout(fn,Math.max(0,(ms||0)/100),...a);
@@ -12,10 +12,11 @@ function page({failChunk,hangChunk,elements=[]}={}){
   class MediaSource extends EventTarget{addSourceBuffer(){return new SourceBuffer();}}
   const urls=new Map();let urlSerial=0;
   const URL={createObjectURL:object=>{const url='blob:page/'+(++urlSerial);urls.set(url,object);return url;},revokeObjectURL:url=>{urls.delete(url);}};
-  const chrome={runtime:{onMessage:{addListener:fn=>{runtimeListener=fn;}},sendMessage:async m=>{sent.push(m);if(m.kind==='chunk'&&hangChunk?.(m))return new Promise(()=>{});await new Promise(r=>setTimeout(r,2));if(m.kind==='chunk'&&failChunk?.(m))return {error:'녹화 세션 불일치.'};return {result:{}};}}};
+  const chrome={runtime:{id:'test',onMessage:{addListener:fn=>{runtimeListener=fn;}},sendMessage:async m=>{sent.push(m);if(m.kind==='chunk'&&hangChunk?.(m))return new Promise(()=>{});await new Promise(r=>setTimeout(r,2));if(m.kind==='chunk'&&failChunk?.(m))return {error:'녹화 세션 불일치.'};return {result:{}};}}};
   const context=vm.createContext({window,document,chrome,MediaSource,SourceBuffer,URL,Blob,EventTarget,Event,crypto,btoa,DataView,Uint8Array,ArrayBuffer,String,Promise,Date,console:{warn(){},error(){},log(){}},setTimeout:fastTimeout,clearTimeout});
   context.window.MediaSource=MediaSource;context.window.SourceBuffer=SourceBuffer;
-  vm.runInContext(fs.readFileSync('capture.js','utf8'),context);
+  const source=fs.readFileSync('capture.js','utf8');assert(source.includes('maxSplits=200'));
+  vm.runInContext(source.replace('maxSplits=200','maxSplits='+maxSplits),context);
   vm.runInContext(fs.readFileSync('bridge.js','utf8'),context);
   const start=(id,group)=>runtimeListener({target:'bridge',kind:'start',session:{id},group},{},()=>{});
   const stop=()=>runtimeListener({target:'bridge',kind:'stop'},{},()=>{});
@@ -76,5 +77,27 @@ const init=new Uint8Array([...box('ftyp',24),...box('moov',64)]);
     const text=new TextEncoder().encode('a sentence'),moov=new Uint8Array([...box('moov',8+16+text.length).subarray(0,8),...box('tenc',16),...text]);new DataView(moov.buffer).setUint32(0,moov.length);
     other.appendBuffer(new Uint8Array([...box('ftyp',24),...moov]));await wait(20);sb.appendBuffer(new Uint8Array(500));await wait(100);
     assert(!p.sent.some(m=>m.kind==='capture-error'&&m.session==='e1'),'other players cannot end the recording');assert(p.sent.some(m=>m.kind==='chunk'&&m.session==='e1'&&m.data.length>200));}
+  // 8. A page restored by back/forward still holds an ended session; a new recording must take over, not be ignored.
+  {const p=page();await wait(5);const ms=new p.MediaSource(),sb=ms.addSourceBuffer('video/mp4');sb.appendBuffer(init);await wait(10);const group=p.lastInventory()[0].id;
+    p.start('f1',group);await wait(5);sb.appendBuffer(new Uint8Array(500));await wait(50);const before=p.sent.length;
+    p.start('f2',group);await wait(5);sb.appendBuffer(new Uint8Array(500));await wait(300);
+    const chunks=p.sent.slice(before).filter(m=>m.kind==='chunk');assert.deepEqual(chunks.map(m=>m.session),['f2','f2'],'init and data of the new session only');
+    p.start('f2',group);await wait(5);sb.appendBuffer(new Uint8Array(500));await wait(50);assert.equal(p.sent.filter(m=>m.kind==='chunk'&&m.session==='f2').length,3,'a repeated start changes nothing');}
+  // 9. A changed timestampOffset starts a new file with its own init; jitter does not, and constant changes stop splitting.
+  {const p=page({maxSplits:3});await wait(5);const ms=new p.MediaSource(),sb=ms.addSourceBuffer('video/mp4');sb.timestampOffset=0;sb.appendBuffer(init);await wait(10);const group=p.lastInventory()[0].id;
+    p.start('o1',group);await wait(5);const feed=async(offset,bytes=new Uint8Array(500))=>{sb.timestampOffset=offset;sb.appendBuffer(bytes);await wait(8);};
+    const files=()=>{const found=new Map();for(const m of p.sent)if(m.kind==='chunk'&&m.session==='o1')found.set(m.track.split('-')[1],[...(found.get(m.track.split('-')[1])||[]),m.offset]);return [...found];};
+    await feed(10);await feed(10.02);await feed(40);await wait(400);
+    assert.deepEqual(files(),[['0',[10,10,10]],['1',[40,40]]],'init plus data per file, each with one offset');
+    // An init segment appended before the offset is set belongs to the data that follows it.
+    await feed(40,init);await feed(70);await wait(300);assert.deepEqual(files().at(-1),['2',[0,70]]);assert.equal(files().length,3);
+    for(let i=0;i<6;i++)await feed(100+i*2);await wait(600);
+    // The init already made one new file, so 1 earlier split and 2 more reach the cap of 3; everything after stays in the last file.
+    assert.deepEqual(files().slice(3),[['3',[100,100]],['4',[102,102,102,102,102,102]]],'splitting is capped and nothing is lost');assert(!p.sent.some(m=>m.kind==='capture-error'));}
+  // 10. Audio cached before the recording keeps the offset each part was played with.
+  {const p=page();await wait(5);const ms=new p.MediaSource(),sb=ms.addSourceBuffer('audio/mp4');sb.appendBuffer(init);await wait(10);const group=p.lastInventory()[0].id;
+    for(const offset of [5,5,30]){sb.timestampOffset=offset;sb.appendBuffer(new Uint8Array(300));await wait(10);}
+    p.start('c1',group);await wait(400);assert.deepEqual(p.sent.filter(m=>m.kind==='chunk').map(m=>[m.track.split('-')[1],m.offset]),[['0',5],['0',5],['0',5],['1',30],['1',30]]);}
+  console.log('PASS: a stale session gives way to a new recording; timestampOffset changes split files, with jitter, late offsets, a cap and cached audio covered');
   console.log('PASS: page-side failure ends only its session, stale transport errors spare the next session, closed/revoked groups are dropped, inventory capped at 64, blob path without async iteration, playing revoked Blobs kept, Blob cap, drain failures reported with the rest delivered, other players cannot end a recording');
 })().catch(error=>{console.error(error);process.exitCode=1;});

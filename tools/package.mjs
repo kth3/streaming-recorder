@@ -42,6 +42,11 @@ for(const file of list)if(/^(tests|work|tools|dist)\//.test(file)||file==='CLAUD
 // Warn about files git does not track: they would be missing from a checkout or archive of the repository.
 let untracked=[];
 try{const tracked=new Set(execFileSync('git',['ls-files','-z'],{cwd:root}).toString('utf8').split('\0'));untracked=list.filter(file=>!tracked.has(file));}catch{untracked=['(git not available)'];}
+// A package must match a commit, so nothing it contains may differ from HEAD.
+if(untracked[0]!=='(git not available)'){
+  const modified=execFileSync('git',['status','--porcelain','--untracked-files=no','--',...list],{cwd:root}).toString('utf8').trimEnd();
+  if(modified)throw new Error('uncommitted changes in packaged files, commit them first:\n'+modified);
+}
 
 const crcTable=Array.from({length:256},(_,n)=>{let c=n;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;return c>>>0;});
 const crc32=bytes=>{let c=0xffffffff;for(const byte of bytes)c=crcTable[(c^byte)&0xff]^(c>>>8);return (c^0xffffffff)>>>0;};
@@ -58,18 +63,26 @@ for(const file of list){
 const directory=Buffer.concat(central),end=Buffer.alloc(22);
 end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(list.length,8);end.writeUInt16LE(list.length,10);end.writeUInt32LE(directory.length,12);end.writeUInt32LE(offset,16);
 const zip=Buffer.concat([...locals,directory,end]),out=path.join(root,'dist',`streaming-recorder-${version}.zip`);
+function entriesOf(bytes){
+  const found=new Map();let position=0;
+  while(bytes.readUInt32LE(position)===0x04034b50){
+    const size=bytes.readUInt32LE(position+18),nameLength=bytes.readUInt16LE(position+26),extra=bytes.readUInt16LE(position+28),name=bytes.toString('utf8',position+30,position+30+nameLength);
+    const start=position+30+nameLength+extra,data=zlib.inflateRawSync(bytes.subarray(start,start+size));
+    if(crc32(data)!==bytes.readUInt32LE(position+14))throw new Error('zip entry is damaged: '+name);
+    found.set(name,data);position=start+size;
+  }
+  return found;
+}
+const differing=found=>[...new Set([...list,...found.keys()])].filter(file=>!list.includes(file)||!found.get(file)?.equals(read(file)));
+// One version stands for one content: an existing package is only rebuilt from the same files.
+if(fs.existsSync(out)){const changed=differing(entriesOf(fs.readFileSync(out)));if(changed.length)throw new Error(`${path.basename(out)} already exists with other contents (${changed.join(', ')}): raise the manifest version`);}
 fs.mkdirSync(path.dirname(out),{recursive:true});
 const temporary=out+'.tmp';fs.writeFileSync(temporary,zip);fs.renameSync(temporary,out);
 
 // Read back what was written: every entry must inflate to exactly its source bytes.
-const check=fs.readFileSync(out);let position=0;const seen=[];
-while(check.readUInt32LE(position)===0x04034b50){
-  const size=check.readUInt32LE(position+18),nameLength=check.readUInt16LE(position+26),extra=check.readUInt16LE(position+28),name=check.toString('utf8',position+30,position+30+nameLength);
-  const start=position+30+nameLength+extra,data=zlib.inflateRawSync(check.subarray(start,start+size));
-  if(!data.equals(read(name))||crc32(data)!==check.readUInt32LE(position+14))throw new Error('zip entry does not match its source: '+name);
-  seen.push(name);position=start+size;
-}
-if(seen.join('\n')!==list.join('\n'))throw new Error('zip entries differ from the package list');
+const written=entriesOf(fs.readFileSync(out)),wrong=differing(written);
+if(wrong.length)throw new Error('zip entry does not match its source: '+wrong.join(', '));
+if([...written.keys()].join('\n')!==list.join('\n'))throw new Error('zip entries differ from the package list');
 console.log(`streaming-recorder ${version}: ${list.length} files, ${(zip.length/1048576).toFixed(2)} MiB -> ${path.relative(root,out)} (verified)`);
 for(const file of list)console.log('  '+file);
 if(untracked.length)console.log('WARNING: not tracked by git (missing from a checkout of the repository): '+untracked.join(', '));

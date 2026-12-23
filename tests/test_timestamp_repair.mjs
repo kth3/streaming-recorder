@@ -238,10 +238,42 @@ async function runAudioVersions(name,{audioSplit,videoSplit,rate1=48000,seekBack
   const back=await runAudioVersions('audio-version-seek-back',{audioSplit:3.0,seekBack:true});
   assert.deepEqual(back.audio.map(p=>p.hash),back.a1.map(p=>p.hash),'after a seek back the newest audio version plays throughout');
 }
+// SourceBuffer.timestampOffset: the raw timeline restarts at 0 (an ad, a DASH period) while playback goes on.
+async function runOffset(name,oldStart){
+  const fragmented=['-movflags','+frag_keyframe+empty_moov+default_base_moof'],file=suffix=>path.join(dir,`${name}-${suffix}.mp4`);
+  const video=(target,source,seconds)=>execFileSync(ffmpeg,['-y','-f','lavfi','-i',`${source}=size=320x180:rate=25`,'-t',String(seconds),'-pix_fmt','yuv420p','-c:v','libx264','-bf','2','-g','50','-video_track_timescale','48000',...fragmented,target],{stdio:'ignore'});
+  const audio=(target,seconds,seed)=>execFileSync(ffmpeg,['-y','-f','lavfi','-i',`anoisesrc=d=${seconds}:c=pink:r=48000:a=0.3:seed=${seed}`,'-c:a','aac','-b:a','96k',...fragmented,'-frag_duration','500000',target],{stdio:'ignore'});
+  video(file('v0'),'testsrc',4);video(file('v1'),'testsrc2',8);audio(file('a0'),4,1);audio(file('a1'),8,2);
+  if(oldStart)for(const suffix of ['v0','a0'])shiftTicks(file(suffix),oldStart*48000);
+  const names=['v0','v1','a0','a1'],[v0,v1,a0,a1]=await Promise.all(names.map(async suffix=>(await inspect(file(suffix)))[0].packets));
+  const blobs=await Promise.all(names.map(async(suffix,i)=>new File([await fs.promises.readFile(file(suffix))],['1-0.media','1-1.media','2-0.media','2-1.media'][i])));
+  const {result,parts}=await remuxToFiles(name,blobs,[0,oldStart+4,0,oldStart+4]);
+  assert.equal(result.length,1,`${name}: one file`);const out=type=>parts[0].find(t=>t.type===type).packets;
+  assert.deepEqual(out('video').map(p=>p.hash),[...v0,...v1].map(p=>p.hash),`${name}: old video, then all of the new one`);
+  const heard=new Set(out('audio').map(p=>p.hash));assert(a1.every(p=>heard.has(p.hash)),`${name}: all new audio`);assert(a0.filter(p=>p.timestamp>=v0[0].timestamp&&p.timestamp<oldStart+4-0.03).every(p=>heard.has(p.hash)),`${name}: old audio up to the switch`);
+  const at=(packets,hash)=>packets.find(p=>p.hash===hash).timestamp;
+  assert(Math.abs(at(out('video'),v1[0].hash)-v1[0].timestamp-at(out('audio'),a1[0].hash)+a1[0].timestamp)<0.03,`${name}: audio and video stay in sync after the switch`);
+}
+async function remuxToFiles(name,blobs,offsets){
+  const outputs=[],result=await remux(blobs,async(part,format)=>{
+    const out=path.join(dir,`${name}-out${part}.${format}`),fd=fs.openSync(out,'w');outputs.push(out);
+    return{name:out,stream:new WritableStream({write(chunk){let n=0;while(n<chunk.data.length)n+=fs.writeSync(fd,chunk.data,n,chunk.data.length-n,chunk.position+n);},close(){fs.closeSync(fd);},abort(){fs.closeSync(fd);}})};
+  },blobs.map(()=>'g'),undefined,offsets);
+  return{result,parts:await Promise.all(outputs.map(inspect))};
+}
+await runOffset('offset-same-start',0);
+await runOffset('offset-raw-overlap',4);
+// Two audio tracks in one file (languages) are both kept.
+{
+  const source=path.join(dir,'two-audio.mp4');
+  execFileSync(ffmpeg,['-y','-f','lavfi','-i','testsrc=size=320x180:rate=25','-f','lavfi','-i','anoisesrc=c=pink:r=48000:a=0.3:seed=1','-f','lavfi','-i','anoisesrc=c=pink:r=48000:a=0.3:seed=2','-map','0:v','-map','1:a','-map','2:a','-t','4','-c:v','libx264','-c:a','aac','-b:a','96k',source],{stdio:'ignore'});
+  const {result,parts}=await remuxToFiles('two-audio',[new File([await fs.promises.readFile(source)],'1-0.media')]),sources=await inspect(source);
+  assert.equal(result.length,1);assert.deepEqual(parts[0].map(t=>[t.type,t.packets.map(p=>p.hash)]),sources.map(t=>[t.type,t.packets.map(p=>p.hash)]),'every track of the file is kept in order');
+}
 await runSwitch('contiguous-switch',[0,4],['320x180','320x180']);
 await runSwitch('resolution-switch',[0,4],['320x180','640x360']);
 await runSwitch('overlapping-switch',[0,3],['320x180','320x180']);
 await runSwitch('many-switches',[0,2,4,6,8],Array(5).fill('320x180'),2);
 await runSwitch('same-config-seek-back',[0,4,8],['320x180','320x180','320x180'],2,true);
 await runSwitch('resolution-seek-back',[0,4,8],['320x180','640x360','320x180'],2,true);
-console.log(`PASS: long and normal B-frame regressions, 48ms audio overlap, cached-audio lead, contiguous/resolution/overlapping switches, 4-switch A/V continuity, and same-config/resolution seek-back (250 video packets, no duplicate audio), audio re-init with same or changed config and with a video switch pass; fixtures retained at ${dir}`);
+console.log(`PASS: long and normal B-frame regressions, 48ms audio overlap, cached-audio lead, contiguous/resolution/overlapping switches, 4-switch A/V continuity, and same-config/resolution seek-back (250 video packets, no duplicate audio), audio re-init with same or changed config and with a video switch, restarted timelines with timestampOffset, and two audio tracks pass; fixtures retained at ${dir}`);

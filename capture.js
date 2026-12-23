@@ -53,8 +53,21 @@
     }
     return false;
   }
+  // The player adds timestampOffset to every timestamp it is fed, which the stored bytes do not show. One stored file
+  // therefore holds one offset: a real change starts a new version. Jitter is ignored, and a player that moves the offset with
+  // every segment stops splitting after a while; the merge then falls back to repairing the overlaps.
+  const offsetJitter=0.05,maxSplits=200;
+  function restart(t){t.started=false;t.offset=null;}
+  function deliver(t,bytes,header,offset,owner) {
+    if(!header||bytes.length>header.length){
+      if(t.offset!==null&&Math.abs(offset-t.offset)>offsetJitter&&t.splits<maxSplits){t.splits++;t.version++;restart(t);}
+      t.offset??=offset;
+    }
+    if(!t.started&&!header)emit(t,t.init.slice(),owner);
+    t.started=true;emit(t,bytes,owner);
+  }
   function emit(track,bytes,owner) {
-    const identity=track.id+'-'+track.version,mime=track.mime,source=track.group;
+    const identity=track.id+'-'+track.version,mime=track.mime,source=track.group,shift=track.offset||0;
     if(aborted.has(owner.id))return;
     // The backlog limit protects a live recording; a stopped session drains what the player already appended.
     if(session?.id===owner.id&&pending+bytes.length>64*1048576) {fail('디스크 전달 지연으로 녹화를 중단함.',owner);return;}
@@ -74,7 +87,7 @@
             event.data.error?reject(new Error(event.data.error)):resolve();
           }
           window.addEventListener('message',ack);
-          send({kind:'chunk',session:owner,id,track:identity,group:source,mime,data:btoa(text)});
+          send({kind:'chunk',session:owner,id,track:identity,group:source,mime,offset:shift,data:btoa(text)});
         });}catch(error){if(owner.id!==stopping)throw error;fail(error.message,owner);}
       }
     }).catch(error=>fail(error.message,owner)).finally(()=>{pending-=bytes.length;});
@@ -84,17 +97,17 @@
     MediaSource.prototype.addSourceBuffer=function(mime) {
       const buffer=add.call(this,mime);
       if(/^(video|audio)\/(mp4|webm)\b/i.test(mime)) {
-        const g=group(this),t={id:String(++serial),mime,group:g.id,init:null,version:0,started:false,cached:[],cachedBytes:0};buffers.set(buffer,t);g.tracks.push(t);inventory();
+        const g=group(this),t={id:String(++serial),mime,group:g.id,init:null,version:0,started:false,offset:null,splits:0,cached:[],cachedBytes:0};buffers.set(buffer,t);g.tracks.push(t);inventory();
       }
       return buffer;
     };
     SourceBuffer.prototype.appendBuffer=function(data) {
       const t=buffers.get(this),g=t&&groups.get(t.group);if(!g) return append.call(this,data);
       const now=Date.now();g.lastReceived=now;if(!g.reported||now-g.reported>1000){g.reported=now;inventory();}
-      if(session&&player&&g.url&&(player.currentSrc===g.url||player.src===g.url)&&session.group!==g.id){session={...session,group:g.id};for(const track of g.tracks)track.started=false;}
+      if(session&&player&&g.url&&(player.currentSrc===g.url||player.src===g.url)&&session.group!==g.id){session={...session,group:g.id};for(const track of g.tracks)restart(track);}
       // Problems in another player's data (a preview, an ad) must not end the recording of this group.
       const mine=session&&session.group===t.group?session:null;
-      let bytes,header;const previous={init:t.init,version:t.version,started:t.started};
+      let bytes,header;const previous={init:t.init,version:t.version,started:t.started,offset:t.offset};
       try {
         const view=ArrayBuffer.isView(data)?new Uint8Array(data.buffer,data.byteOffset,data.byteLength):new Uint8Array(data);
         header=init(view,t.mime);
@@ -102,7 +115,7 @@
         if(header) {
           let text='';if(t.mime.includes('webm'))for(let i=0;i<header.length;i+=8192)text+=String.fromCharCode(...header.subarray(i,i+8192));
           if(t.mime.includes('webm')?/pssh|tenc|encv|enca/.test(text):hasBox(header,['pssh','tenc','encv','enca'])){if(mine)fail('암호화 데이터는 녹화할 수 없음.',mine);return append.call(this,data);}
-          if(t.started){t.version++;t.started=false;}t.init=header;
+          if(t.started){t.version++;restart(t);}t.init=header;
         }
         if(session && t.group===session.group) {
           if(encrypted()) fail('암호화 영상은 녹화할 수 없음.');
@@ -113,18 +126,20 @@
       const owner=session&&session.group===t.group?session:null;let result;
       try{result=append.call(this,data);}catch(error){if(header)Object.assign(t,previous);if(owner&&!['InvalidStateError','QuotaExceededError'].includes(error.name))fail('플레이어 데이터 입력 실패.',owner);throw error;}
       if(!bytes) return result;
-      draining++;let rejected=false;const reject=()=>{rejected=true;};
+      draining++;let rejected=false,offset=0;const reject=()=>{rejected=true;};
+      // Read once the append is done ('sequence' mode sets it meanwhile) but before the page's own handlers can move it on.
+      this.addEventListener('updateend',()=>{offset=Number.isFinite(this.timestampOffset)?this.timestampOffset:0;},{once:true,capture:true});
       this.addEventListener('error',reject);this.addEventListener('abort',reject);
       this.addEventListener('updateend',()=>{
         this.removeEventListener('error',reject);this.removeEventListener('abort',reject);
         if(rejected){if(header)Object.assign(t,previous);}
         else {
           const receiver=owner||session&&session.group===t.group&&session;
-          if(receiver){if(!t.started && !header) emit(t,t.init.slice(),receiver);t.started=true;emit(t,bytes,receiver);}
+          if(receiver)deliver(t,bytes,header,offset,receiver);
           else if(/^audio\//i.test(t.mime)){
             if(header){t.cached=[];t.cachedBytes=0;}
             const payload=header?bytes.slice(header.length):bytes;
-            if(payload.length){t.cached.push(payload);t.cachedBytes+=payload.length;while(t.cachedBytes>16*1048576)t.cachedBytes-=t.cached.shift().length;}
+            if(payload.length){t.cached.push({payload,offset});t.cachedBytes+=payload.length;while(t.cachedBytes>16*1048576)t.cachedBytes-=t.cached.shift().payload.length;}
           }
         }
         draining--;
@@ -132,7 +147,7 @@
     };
     if(SourceBuffer.prototype.changeType) {
       const change=SourceBuffer.prototype.changeType;
-      SourceBuffer.prototype.changeType=function(mime) {const result=change.call(this,mime),t=buffers.get(this);if(t){t.version++;t.mime=mime;t.init=null;t.started=false;t.cached=[];t.cachedBytes=0;inventory();}return result;};
+      SourceBuffer.prototype.changeType=function(mime) {const result=change.call(this,mime),t=buffers.get(this);if(t){t.version++;t.mime=mime;t.init=null;restart(t);t.cached=[];t.cachedBytes=0;inventory();}return result;};
     }
   }
   const create=URL.createObjectURL,revoke=URL.revokeObjectURL;
@@ -158,10 +173,14 @@
     if(m.kind==='disconnect'){fail('확장 연결이 끊어짐: '+m.message);return;}
     if(m.kind==='inventory') inventory();
     if(m.kind==='start') {
-      if(session) return;
+      if(session){
+        if(session.id===m.session.id)return;
+        // A page restored by back/forward still holds the session that ended while it was away; that must not block this one.
+        aborted.add(session.id);session=null;prune();
+      }
       if(!groups.has(m.group) || encrypted()){send({kind:'error',session:m.session,message:'선택한 재생 데이터를 수집할 수 없음.'});return;}
-      session={id:m.session.id,group:m.group};const g=groups.get(m.group);player=[...document.querySelectorAll('video,audio')].find(v=>g.url&&(v.currentSrc===g.url||v.src===g.url))||null;for(const t of g.tracks)t.started=false;
-      for(const t of g.tracks)if(t.init&&t.cached?.length){emit(t,t.init.slice(),session);for(const bytes of t.cached)emit(t,bytes,session);t.started=true;t.cached=[];t.cachedBytes=0;}
+      session={id:m.session.id,group:m.group};const g=groups.get(m.group);player=[...document.querySelectorAll('video,audio')].find(v=>g.url&&(v.currentSrc===g.url||v.src===g.url))||null;for(const t of g.tracks){restart(t);t.splits=0;}
+      for(const t of g.tracks)if(t.init&&t.cached?.length){for(const {payload,offset} of t.cached)deliver(t,payload,null,offset,session);t.cached=[];t.cachedBytes=0;}
       // A reader loop instead of for-await keeps Chrome 119-123 working (ReadableStream async iteration arrived in 124).
       if(g.blob){const owner=session,track={...g.tracks[0],group:g.id,version:0},reader=g.blob.stream().getReader();
         try{while(true){const {done,value}=await reader.read();if(done)break;if(session?.id!==owner.id){reader.cancel().catch(()=>{});break;}emit(track,value,owner);await queue;}}catch(error){fail(error.message,owner);}}
