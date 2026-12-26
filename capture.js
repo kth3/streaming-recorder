@@ -51,6 +51,51 @@
     }
     return null;
   }
+  // Pages may append in pieces that end anywhere, so box boundaries are followed across appends.
+  const join=(a,b)=>{const both=new Uint8Array(a.length+b.length);both.set(a);both.set(b,a.length);return both;};
+  // The MP4 box or WebM element at a position: name, header length, content size (Infinity when open or unreadable), or null
+  // when its header is cut off. A WebM Segment, or a Cluster without a size, is entered instead of skipped.
+  function headerAt(bytes,at,webm) {
+    if(!webm){
+      if(at+8>bytes.length)return null;
+      const view=new DataView(bytes.buffer,bytes.byteOffset+at,bytes.length-at),name=String.fromCharCode(...bytes.subarray(at+4,at+8));let length=8,size=view.getUint32(0);
+      if(size===1){if(at+16>bytes.length)return null;length=16;size=view.getUint32(8)*2**32+view.getUint32(12);}
+      return {name,length,size:size<length?Infinity:size-length};
+    }
+    const number=(from,id)=>{
+      const first=bytes[from];if(first===undefined)return null;
+      const length=Math.clz32(first)-23;if(length>8)return {length:1,value:Infinity};if(from+length>bytes.length)return null;
+      let value=id?first:first&(0xff>>length),open=value===0xff>>length;for(let i=1;i<length;i++){value=value*256+bytes[from+i];open&&=bytes[from+i]===0xff;}
+      return {length,value:open&&!id?Infinity:value};
+    };
+    const id=number(at,true),size=id&&number(at+id.length,false);if(!size)return null;
+    const name={0x1a45dfa3:'ebml',0x18538067:'segment',0x1654ae6b:'tracks',0x1f43b675:'cluster'}[id.value]||'';
+    return {name,length:id.length+size.length,size:name==='segment'||name==='cluster'&&size.value===Infinity?0:size.value};
+  }
+  // An init segment whose end has not been appended yet.
+  function unfinished(bytes,webm) {
+    for(let at=0;;){
+      const box=headerAt(bytes,at,webm);if(!box)return at>0;
+      if(webm?!at&&box.name!=='ebml'||box.name==='cluster':!(at?['ftyp','free','moov']:['ftyp','moov']).includes(box.name))return false;
+      at+=box.length+box.size;if(at===Infinity)return false;if(at>bytes.length)return true;
+      if(box.name==='moov'||box.name==='tracks')return false;
+    }
+  }
+  // Where the stream stands after an append: bytes left in the current box, a cut-off header, the last box. start is the first
+  // place in the append where a file could begin.
+  const aligned={left:0,head:new Uint8Array(0),last:''};
+  function follow({left,head,last},view,webm) {
+    let at=0,start=-1;
+    while(at<view.length){
+      if(left){const skipped=Math.min(left,view.length-at);left-=skipped;at+=skipped;continue;}
+      const box=head.length?headerAt(join(head,view.subarray(at,at+16)),0,webm):headerAt(view,at,webm);
+      if(!box){head=join(head,view.subarray(at));break;}
+      if(start<0&&!head.length&&(webm?box.name==='cluster':box.name!=='mdat'))start=at;
+      at+=box.length-head.length;head=aligned.head;left=box.size;last=box.name;
+    }
+    return {position:{left,head,last},start};
+  }
+  const broken=({left,head,last})=>left!==Infinity&&(left>0||head.length>0||last==='moof');
   // Encryption boxes are matched as real MP4 boxes (size + type), not as any text inside the init segment.
   function hasBox(bytes,types) {
     for(let i=4;i+4<=bytes.length;i++){
@@ -62,9 +107,11 @@
   }
   // A version is one init segment plus the media appended after it, stored as one file with its init written once per session.
   const newVersion=(number,mime,header)=>({number,mime,init:header,session:null});
-  function deliver(t,version,bytes,header,offset,owner) {
+  function deliver(t,version,bytes,header,offset,owner,start=0) {
     if(version.session!==owner.id){
       if(!header&&!version.init){fail('초기화 데이터가 없음. 영상 탭을 새로고침한 뒤 다시 시작해줘.',owner);return;}
+      // A file cannot begin inside a segment that was already under way.
+      if(!header){if(start<0)return;bytes=bytes.subarray(start);}
       version.session=owner.id;if(!header)emit(t,version,version.init,owner,offset);
     }
     emit(t,version,bytes,owner,offset);
@@ -98,32 +145,36 @@
   }
   // The end of one append, in the order the page made them: only an accepted init starts a new version, and a changeType made
   // while the append was still being reported applies after it.
-  function settle(t,{bytes,header,mime,offset,owner,rejected,retype}) {
+  function settle(t,{bytes,header,mime,offset,owner,rejected,retype,start,fresh,before}) {
     let receiver=null;
     try{
       if(!rejected){
         if(header)t.version=newVersion(t.version.number+1,mime,header);
+        else if(fresh&&t.version.init)t.version=newVersion(t.version.number+1,mime,t.version.init);
         // Data of a session that was given up meanwhile goes to the one now recording this group.
         receiver=owner&&!aborted.has(owner.id)?owner:session&&session.group===t.group?session:null;
-        if(bytes&&receiver)deliver(t,t.version,bytes,header,offset,receiver);
+        if(bytes&&receiver)deliver(t,t.version,bytes,header,offset,receiver,start);
         else if(bytes&&/^audio\//i.test(mime)){
           if(header){t.cached=[];t.cachedBytes=0;}
           const payload=header?bytes.slice(header.length):bytes;
-          if(payload.length){t.cached.push({version:t.version,payload,offset});t.cachedBytes+=payload.length;while(t.cachedBytes>16*1048576)t.cachedBytes-=t.cached.shift().payload.length;}
+          if(payload.length){t.cached.push({version:t.version,payload,offset,start:header?0:start});t.cachedBytes+=payload.length;while(t.cachedBytes>16*1048576)t.cachedBytes-=t.cached.shift().payload.length;}
         }
-      }
+      }else if(rejected==='error')interrupt(t,before);
     }catch(error){if(receiver)fail('수신 데이터 처리 실패: '+error.message,receiver);}
     finally{if(bytes)draining--;if(retype)changed(t,retype);}
   }
+  // The player forgot an unfinished segment. What follows it goes to a new file with the same init, because the rest of the old
+  // one could not be read past the gap.
+  function interrupt(t,position){t.fresh||=broken(position);t.position=aligned;t.partial=null;}
   function changed(t,mime){t.version=newVersion(t.version.number+1,mime,null);t.cached=[];t.cachedBytes=0;}
   // Events do not name their append, and the page may start the next one (after abort(), or at 'update') before the last events
   // of the previous one arrive. Each append begins with updatestart and ends with updateend, so they are matched in order;
   // the same events of remove() find no append started and are ignored.
   function watch(buffer,t) {
-    const running=()=>t.appends[0]?.started?t.appends[0]:null,reject=()=>{const append=running();if(append)append.rejected=true;};
+    const running=()=>t.appends[0]?.started?t.appends[0]:null,reject=event=>{const append=running();if(append)append.rejected=event;};
     // Capture listeners run before the page's own, which often append the next segment right away.
     const on=(type,listener)=>buffer.addEventListener(type,listener,true);
-    on('updatestart',()=>{if(t.appends[0])t.appends[0].started=true;});on('error',reject);on('abort',reject);
+    on('updatestart',()=>{if(t.appends[0])t.appends[0].started=true;});on('error',()=>reject('error'));on('abort',()=>reject('abort'));
     // In 'sequence' mode the browser sets the offset from the data: it is read here, before the page can prepare the next append.
     on('update',()=>{const append=running();if(append?.sequence)append.offset=offsetOf(buffer);});
     on('updateend',()=>{if(running())settle(t,t.appends.shift());});
@@ -134,7 +185,11 @@
     MediaSource.prototype.addSourceBuffer=function(mime) {
       const buffer=add.call(this,mime);
       if(/^(video|audio)\/(mp4|webm)\b/i.test(mime)) {
-        const g=group(this),t={id:String(++serial),mime,group:g.id,version:newVersion(0,mime,null),appends:[],cached:[],cachedBytes:0};buffers.set(buffer,t);watch(buffer,t);g.tracks.push(t);inventory();
+        const g=group(this),t={buffer,id:String(++serial),mime,group:g.id,version:newVersion(0,mime,null),appends:[],cached:[],cachedBytes:0,position:aligned,partial:null,fresh:false};
+        // A buffer added in place of a removed one continues its track, as later versions.
+        const present=this.sourceBuffers&&Array.from(this.sourceBuffers),kind=value=>value.slice(0,5).toLowerCase(),old=present&&g.tracks.find(o=>o.buffer&&!present.includes(o.buffer)&&kind(o.mime)===kind(mime));
+        if(old){g.tracks.splice(g.tracks.indexOf(old),1);t.id=old.id;t.cached=old.cached;t.cachedBytes=old.cachedBytes;t.version=newVersion(old.version.number+1+2*old.appends.length,mime,null);}
+        buffers.set(buffer,t);watch(buffer,t);g.tracks.push(t);inventory();
       }
       return buffer;
     };
@@ -144,26 +199,46 @@
       if(session&&player&&g.url&&(player.currentSrc===g.url||player.src===g.url)&&session.group!==g.id)session={...session,group:g.id};
       // Problems in another player's data (a preview, an ad) must not end the recording of this group.
       const mine=session&&session.group===t.group?session:null;
-      let bytes=null,header=null,protectedData=false;
+      let bytes=null,header=null,protectedData=false,start=0;const {position:before,partial,fresh}=t,webm=t.mime.includes('webm');
       try {
-        const view=ArrayBuffer.isView(data)?new Uint8Array(data.buffer,data.byteOffset,data.byteLength):new Uint8Array(data);
-        header=init(view,t.mime);
+        let view=ArrayBuffer.isView(data)?new Uint8Array(data.buffer,data.byteOffset,data.byteLength):new Uint8Array(data);
+        ({position:t.position,start}=follow(before,view,webm));t.fresh=false;t.partial=null;if(before.left===Infinity)start=0;
+        // An init that comes in pieces is kept back until it is whole.
+        // Keep a split box header for the next append, not at the tail of the cached init.
+        if(!partial&&before.head.length)view=join(before.head,view);
+        const whole=partial?join(partial,view):view,boundary=partial||before.left===Infinity||!before.left;
+        const waiting=boundary&&whole.length&&whole.length<16*1048576&&(!headerAt(whole,0,webm)||unfinished(whole,webm));
+        if(waiting)t.partial=whole.slice();
+        else if(boundary){
+          header=init(whole,t.mime);
+          if(partial||before.head.length){view=whole;start=follow(aligned,whole,webm).start;}
+        }
+        if(!waiting&&t.position.head.length){
+          view=view.subarray(0,view.length-t.position.head.length);
+          if(header?.length>view.length)header=header.slice(0,view.length);
+        }
         if(header) {
           let text='';if(t.mime.includes('webm'))for(let i=0;i<header.length;i+=8192)text+=String.fromCharCode(...header.subarray(i,i+8192));
           protectedData=t.mime.includes('webm')?/pssh|tenc|encv|enca/.test(text):hasBox(header,['pssh','tenc','encv','enca']);
         }
         if(mine&&(protectedData||encrypted()))fail(protectedData?'암호화 데이터는 녹화할 수 없음.':'암호화 영상은 녹화할 수 없음.',mine);
-        if(!protectedData&&(session&&session.group===t.group||/^audio\//i.test(t.mime)))bytes=view.slice();
+        if(!protectedData&&!waiting&&(session&&session.group===t.group||/^audio\//i.test(t.mime)))bytes=view.slice();
       } catch(error) {if(mine)fail('수신 데이터 처리 실패: '+error.message,mine);}
       const owner=session&&session.group===t.group?session:null,offset=offsetOf(this),sequence=this.mode==='sequence';
       let result;
-      try{result=append.call(this,data);}catch(error){if(owner&&!['InvalidStateError','QuotaExceededError'].includes(error.name))fail('플레이어 데이터 입력 실패.',owner);throw error;}
-      t.appends.push({bytes,header:protectedData?null:header,mime:t.mime,offset,sequence,owner});if(bytes)draining++;
+      try{result=append.call(this,data);}catch(error){Object.assign(t,{position:before,partial,fresh});if(owner&&!['InvalidStateError','QuotaExceededError'].includes(error.name))fail('플레이어 데이터 입력 실패.',owner);throw error;}
+      t.appends.push({bytes,header:protectedData?null:header,mime:t.mime,offset,sequence,owner,start,before,fresh:t.partial?false:fresh});if(t.partial)t.fresh=fresh;if(bytes)draining++;
+      return result;
+    };
+    const abort=SourceBuffer.prototype.abort;
+    if(abort)SourceBuffer.prototype.abort=function() {
+      const running=this.updating,result=abort.call(this),t=buffers.get(this),last=t?.appends.at(-1);
+      if(t){if(running&&last){t.fresh=t.fresh||last.fresh;interrupt(t,last.before);}else interrupt(t,t.position);}
       return result;
     };
     if(SourceBuffer.prototype.changeType) {
       const change=SourceBuffer.prototype.changeType;
-      SourceBuffer.prototype.changeType=function(mime) {const result=change.call(this,mime),t=buffers.get(this);if(t){const last=t.appends.at(-1);t.mime=mime;if(last)last.retype=mime;else changed(t,mime);inventory();}return result;};
+      SourceBuffer.prototype.changeType=function(mime) {const result=change.call(this,mime),t=buffers.get(this);if(t){const last=t.appends.at(-1);t.mime=mime;t.position=aligned;t.partial=null;t.fresh=false;if(last)last.retype=mime;else changed(t,mime);inventory();}return result;};
     }
   }
   const create=URL.createObjectURL,revoke=URL.revokeObjectURL;
@@ -197,7 +272,7 @@
       if(!groups.has(m.group) || encrypted()){send({kind:'error',session:m.session,message:'선택한 재생 데이터를 수집할 수 없음.'});return;}
       session={id:m.session.id,group:m.group};const g=groups.get(m.group);player=[...document.querySelectorAll('video,audio')].find(v=>g.url&&(v.currentSrc===g.url||v.src===g.url))||null;
       const starting=session;
-      for(const t of g.tracks)if(t.cached?.length){for(const {version,payload,offset} of t.cached)if(version.init)deliver(t,version,payload,null,offset,starting);t.cached=[];t.cachedBytes=0;}
+      for(const t of g.tracks)if(t.cached?.length){for(const {version,payload,offset,start} of t.cached)if(version.init)deliver(t,version,payload,null,offset,starting,start);t.cached=[];t.cachedBytes=0;}
       // A reader loop instead of for-await keeps Chrome 119-123 working (ReadableStream async iteration arrived in 124).
       if(g.blob){const owner=session,track={...g.tracks[0],group:g.id},version=newVersion(0,track.mime,null),reader=g.blob.stream().getReader();
         try{while(true){const {done,value}=await reader.read();if(done)break;if(session?.id!==owner.id){reader.cancel().catch(()=>{});break;}emit(track,version,value,owner,0);await queue;}}catch(error){fail(error.message,owner);}}

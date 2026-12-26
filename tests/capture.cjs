@@ -137,6 +137,37 @@ const init=new Uint8Array([...box('ftyp',24),...box('moov',64)]);
     const again=ms.addSourceBuffer('video/mp4');again.appendBuffer(init);await wait(20);again.appendBuffer(media());await wait(300);
     const chunks=p.sent.filter(m=>m.kind==='chunk'&&m.session==='g1');assert.deepEqual(chunks.map(kind),['init','data','init','data']);
     assert.equal(new Set(chunks.map(m=>m.group)).size,2,'each playback has its own group');assert.equal(p.lastInventory().length,1,'the closed one is gone');}
+  const waitForChunks=async(p,id,n)=>{
+    const deadline=Date.now()+2000;
+    while(bytesOf(p,id).length<n&&Date.now()<deadline)await wait(10);
+  };
+  // 18. An init in pieces is stored once, whole, in MP4 and WebM.
+  const text=m=>Buffer.from(m.data,'base64').toString('hex'),bytesOf=(p,id)=>p.sent.filter(m=>m.kind==='chunk'&&m.session===id).map(m=>[m.track.split('-')[1],text(m)]),hex=b=>Buffer.from(b).toString('hex');
+  const segment=size=>new Uint8Array([...box('moof',16),...box('mdat',size)]);
+  const webm=new Uint8Array([0x1a,0x45,0xdf,0xa3,0x84,1,2,3,4,0x18,0x53,0x80,0x67,0xff,0x16,0x54,0xae,0x6b,0x88,1,2,3,4,5,6,7,8]),cluster=new Uint8Array([0x1f,0x43,0xb6,0x75,0x84,9,9,9,9]);
+  for(const [type,whole,data] of [['video/mp4',init,segment(40)],['video/webm',webm,cluster]])for(const live of [true,false]){
+    const p=page();await wait(5);const ms=new p.MediaSource(),sb=ms.addSourceBuffer(type);sb.appendBuffer(new Uint8Array());await wait(10);const group=p.lastInventory()[0].id;if(live)p.start('p1',group);await wait(5);
+    for(const [from,to] of [[0,2],[2,12],[12,20],[20,whole.length]]){sb.appendBuffer(whole.slice(from,to));await wait(10);}if(!live)p.start('p1',group);await wait(5);sb.appendBuffer(data);await waitForChunks(p,'p1',2);
+    assert.equal(bytesOf(p,'p1').map(([,b])=>b).join(''),hex(whole)+hex(data),type+(live?' live':' before the recording'));}
+  for(const n of [2,3]){
+    const p=page();await wait(5);const ms=new p.MediaSource(),sb=ms.addSourceBuffer('video/webm');
+    sb.appendBuffer(joinBytes(webm,cluster.slice(0,n)));await wait(30);p.start('split',p.lastInventory()[0].id);await wait(20);
+    sb.appendBuffer(joinBytes(cluster.slice(n),cluster));await waitForChunks(p,'split',2);
+    assert.equal(bytesOf(p,'split').map(([,b])=>b).join(''),hex(webm)+hex(cluster).repeat(2));
+    function joinBytes(a,b){return new Uint8Array([...a,...b]);}
+  }
+  // 19. A segment given up on a seek ends its file; the next one goes to a new file with the same init. A whole one does not.
+  {const {p,sb,group}=await player();p.start('x1',group);await wait(20);const one=segment(100),two=segment(60);const put=async b=>{sb.appendBuffer(b);await wait(10);};
+    await put(one);sb.abort();await put(two);await put(one.slice(0,50));sb.appendBuffer(one.slice(50,70));sb.abort();await put(two);await waitForChunks(p,'x1',6);
+    assert.deepEqual(bytesOf(p,'x1'),[['1',hex(init)],['1',hex(one)],['1',hex(two)],['1',hex(one.slice(0,50))],['2',hex(init)],['2',hex(two)]]);}
+  // 20. A recording that starts inside a segment begins with the next one.
+  {const {p,sb,group}=await player(),one=segment(100),two=segment(60);sb.appendBuffer(one.slice(0,50));await wait(10);p.start('y1',group);await wait(10);
+    sb.appendBuffer(one.slice(50,90));await wait(10);sb.appendBuffer(new Uint8Array([...one.slice(90),...two]));await waitForChunks(p,'y1',2);assert.deepEqual(bytesOf(p,'y1'),[['1',hex(init)],['1',hex(two)]]);}
+  // 21. A SourceBuffer that replaces a removed one continues its track; one added next to it does not.
+  {const p=page();await wait(5);const ms=new p.MediaSource();ms.sourceBuffers=[];const add=()=>{const sb=ms.addSourceBuffer('audio/mp4');ms.sourceBuffers.push(sb);return sb;};
+    const put=async sb=>{sb.appendBuffer(init);await wait(10);sb.appendBuffer(segment(40));await wait(10);};const a=add();await wait(10);p.start('z1',p.lastInventory()[0].id);await wait(10);await put(a);const b=add();await put(b);
+    ms.sourceBuffers.splice(0,1);await put(add());await waitForChunks(p,'z1',6);const names=[...new Set(p.sent.filter(m=>m.kind==='chunk').map(m=>m.track))].map(n=>n.split('-'));
+    assert.equal(names.length,3);assert.equal(names[0][0],names[2][0]);assert.notEqual(names[0][1],names[2][1]);assert.notEqual(names[0][0],names[1][0]);}
   // 17. A MediaSource that was closed and opened again during a recording can be recorded again.
   {const {p,ms,sb,group}=await player();p.start('m1',group);await wait(20);sb.appendBuffer(media());await wait(100);ms.dispatchEvent(new Event('sourceclose'));
     const again=ms.addSourceBuffer('video/mp4');again.appendBuffer(init);await wait(50);p.start('m2',p.lastInventory()[0].id);await wait(20);again.appendBuffer(media());await wait(400);

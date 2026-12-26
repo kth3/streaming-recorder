@@ -35,7 +35,7 @@ async function store([id,...list]){
   }
   return {type:id[0]==='1'?'video':'audio',file:new File(parts,id+'.media'),offsets,pieces};
 }
-async function check(name,tracks,{files=1,until,silent=[0,0],cut=0.001}){
+async function check(name,tracks,{files=1,until,gone=[0,0],cut=0.001}){
   const stored=await Promise.all(tracks.map(store)),outputs=[];
   await remux(stored.map(track=>track.file),async()=>{let data=Buffer.alloc(0);const output={};outputs.push(output);return {name,stream:new WritableStream({write(chunk){const end=chunk.position+chunk.data.length;if(end>data.length)data=Buffer.concat([data,Buffer.alloc(end-data.length)]);data.set(chunk.data,chunk.position);},close(){output.blob=new Blob([data]);}})};},stored.map(()=>'g'),undefined,stored.map(track=>track.offsets));
   assert.equal(outputs.length,files,name+': files');const parts=await Promise.all(outputs.map(output=>inspect(output.blob)));
@@ -55,7 +55,7 @@ async function check(name,tracks,{files=1,until,silent=[0,0],cut=0.001}){
   for(const type of ['video','audio']){
     const list=pieces(type),margin=type==='video'?cut:0.05;
     for(const [index,piece] of list.entries())for(const packet of piece){
-      if(packet.at>=until||type==='audio'&&packet.at>=silent[0]&&packet.at<silent[1]||list.slice(index+1).some(later=>packet.at>later[0].at-margin&&packet.at<later.at(-1).at+later.at(-1).length-0.001))continue;
+      if(packet.at>=until||type==='video'&&index===0&&packet.at>=gone[0]-0.001&&packet.at<gone[1]-0.001||list.slice(index+1).some(later=>packet.at>later[0].at-margin&&packet.at<later.at(-1).at+later.at(-1).length-0.001))continue;
       assert([-1,0,1].some(step=>written[type].has(packet.hash+(Math.round(packet.at*500)+step))),`${name}: ${type} at ${packet.at.toFixed(3)} is kept`);
     }
   }
@@ -71,10 +71,41 @@ await check('B-frames cut inside a GOP',[['1-0',[b1,0,4,-0.08]],['1-1',[b2,0,4,2
 await check('short stop without audio',[['1-0',[v1,6,8,0],[v1,4,5,0],[v1,0,3,0]],['2-0',[a1,6,8,0],[a1,0,3,0]]],{until:7.98});
 await check('offset that steps back',[['1-0',[slow,0,4,0],[slow,4,8,-3]],['1-1',[v2,5,8,0]],['2-0',[a1,0,8,0]]],{until:7.98});
 // The keyframe at 2 + 0.26 s is looked up as 2.1 + 0.26 - 0.1 s, one rounding step later; missing it costs the new audio. A new
-// audio format starts its file at a keyframe up to 0.1 s early, which leaves that moment silent.
-await check('audio switch at a keyframe',[['1-0',[slow,0,4,0.26]],['2-0',[a1,0,2,0.26]],['2-1',[late,0,3,0.26]]],{files:2,until:4.2,silent:[2.25,2.36]});
+// audio format starts its file at a keyframe up to 0.1 s early, but the old audio plays up to the switch.
+await check('audio switch at a keyframe',[['1-0',[slow,0,4,0.26]],['2-0',[a1,0,2,0.26]],['2-1',[late,0,3,0.26]]],{files:2,until:4.2});
 // An audio packet at 1.92 s and a version that starts one rounding step after it.
 await check('packet on a noisy boundary',[['1-0',[v1,0,4,0]],['1-1',[v2,0,4,1.9200000000000002]],['2-0',[a1,0,6,0]]],{until:5.9});
+// Audio and video step back together inside a GOP.
+for(const shift of [-1.024,-1,-0.08])await check('step back inside a GOP '+shift,[['1-0',[slow,0,4,0],[slow,4,8,shift]],['2-0',[a1,0,4,0],[a1,4,8,shift]]],{until:7.98+shift});
+// A newer version is shown to its end; the player then lacks the frames that needed the replaced ones.
+await check('newer version across an older keyframe',[['1-0',[slow,0,8,0]],['1-1',[v2,0,2,1]],['2-0',[a1,0,8,0]]],{until:7.98,gone:[3,4]});
+await check('key covered for 80ms',[['1-0',[slow,0,8,0]],['1-1',[v2,0,1,1.08]],['2-0',[a1,0,8,0]]],{until:7.98,gone:[2.08,4]});
+await check('audio change 48ms after key',[['1-0',[slow,0,4,0]],['2-0',[a1,0,2,0]],['2-1',[late,0,2,-0.052]]],{files:2,until:3.98});
+const brief=fragments(make('-f','lavfi','-i','anoisesrc=d=0.06:r=44100:seed=3','-c:a','aac'),1);
+const brief48=fragments(make('-f','lavfi','-i','anoisesrc=d=0.06:r=48000:seed=4','-c:a','aac'),1);
+await check('two short audio versions',[['1-0',[slow,0,4,0]],['2-0',[brief48,0,1,0]],['2-1',[brief,0,1,0.09]]],{files:2,until:3.98});
+await check('short final audio',[['1-0',[slow,0,4,0]],['2-0',[a1,0,2,0]],['2-1',[brief,0,1,2.048]]],{files:2,until:3.98});
+// An audio format that changes away from any keyframe: the next file repeats the video from the last one.
+await check('audio switch after the last keyframe',[['1-0',[slow,0,4,0]],['2-0',[a1,0,2,0]],['2-1',[late,0,3,0.1]]],{files:2,until:3.98});
+await check('audio format replaced for a while',[['1-0',[slow,0,8,0]],['2-0',[a1,0,8,0]],['2-1',[late,0,2,0.2]]],{files:3,until:7.98});
+await check('audio SourceBuffer replaced',[['1-0',[v1,0,8,0]],['2-0',[a1,0,2,0]],['3-0',[a1,2,8,0]]],{until:7.98});
+await assert.rejects(check('two audio SourceBuffers at once',[['1-0',[v1,0,8,0]],['2-0',[a1,0,8,0]],['3-0',[a1,2,8,0]]],{until:0}),/자동 선택할 수 없음/);
+// Replacements leave a short gap where the old keyframe and audio still play.
+const fine=video('testsrc',5);
+await check('old key in a short gap',[['1-0',[v1,0,4,0]],['1-1',[fine,0.4,1,0],[fine,1.2,2,0]],['2-0',[a1,0,4,0]]],{until:3.98});
+const fineAudio=fragments(make('-f','lavfi','-i','anoisesrc=d=4:r=48000:seed=7','-c:a','aac','-frag_duration','200000'),0.2);
+await check('old audio in a short gap',[['1-0',[v1,0,4,0]],['2-0',[a1,0,4,0]],['2-1',[fineAudio,0,1,0],[fineAudio,1.2,2,0]]],{until:3.98});
+// A gap within a GOP cannot be filled by switching away from the key its remaining frames depend on.
+const splitGop=fragments(make('-f','lavfi','-i','testsrc=size=320x180:rate=25','-t','2','-pix_fmt','yuv420p','-c:v','libx264','-bf','0','-g','50','-frag_duration','1000000'),1);
+for(const gap of [1/12800,0.04])await check('gap inside GOP '+gap,[['1-0',[v1,0,4,0]],['1-1',[splitGop,0,1,0],[splitGop,1,2,gap]],['2-0',[a1,0,4,0]]],{until:3.98,gone:[1,3]});
+await check('no audio packet in one tick',[['1-0',[v1,0,6,0]],['2-0',[a1,0,6,0]],['2-1',[late,0,1,0],[late,1,2,1/44100]]],{files:3,until:5.98});
+// Audio reverts at 1.998 s, but the first restored packet belongs to the next resolution at 2 s.
+const smaller=fragments(make('-f','lavfi','-i','testsrc=size=160x90:rate=25','-t','2','-pix_fmt','yuv420p','-c:v','libx264','-bf','0','-g','50'),2);
+const replacement=audio(44100,9),tail=(await inspect(new Blob(replacement.parts.slice(0,5))))[0].packets.at(-1);
+await check('audio returns across resolution cut',[['1-0',[slow,0,2,0]],['1-1',[smaller,0,2,2]],['2-0',[a1,0,4,0]],['2-1',[replacement,0,2,1.998-tail.at-tail.length]]],{files:2,until:3.98});
+// A file that ends inside a segment (the player gave it up on a seek), and the one that goes on after it.
+{const cutOff={parts:[...v1.parts.slice(0,4),v1.parts[4].subarray(0,v1.parts[4].length>>1)],each:1};
+  await check('segment cut off by a seek',[['1-0',[cutOff,0,4,0]],['1-1',[v1,4,8,0]],['2-0',[a1,0,8,0]]],{until:7.98});}
 // Recordings up to 1.0.9 do not tell where their data was played: no guess is made about what replaced what.
 {const files=['1-0','1-1'].map((id,i)=>new File([v1,v2][i].parts,id+'.media'));
   await assert.rejects(remux(files,()=>assert.fail('nothing is written'),['g','g'],undefined,[[],[]]),/확정할 수 없음/);}

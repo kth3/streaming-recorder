@@ -101,6 +101,11 @@ class Directory{
   {const orderRoot=new Directory(),w5=worker(orderRoot);await w5({kind:'start',session:{id:'order'}});await w5({...chunk('order',[1,2]),offset:0});
     const folder=orderRoot.directories.get('order'),original=folder.getFileHandle.bind(folder);folder.getFileHandle=async(name,options)=>{const file=await original(name,options);return /^state|^failures/.test(name)?{...file,createSyncAccessHandle:async()=>{throw Object.assign(new Error('quota'),{name:'QuotaExceededError'});}}:file;};
     assert((await w5({...chunk('order',[3]),offset:12.5})).error);assert.deepEqual([...folder.files.get('v.media')],[1,2],'no data is stored under an offset that could not be written down');}
+  // state.json was cut off, and the disk is still full when the recording is saved again: the spare copy must survive that too.
+  {const spareRoot=new Directory(),w7=worker(spareRoot);await w7({kind:'start',session:{id:'spare'}});await w7({...chunk('spare',[1,2]),offset:0});await w7({kind:'start',session:{id:'elsewhere'}});
+    const folder=spareRoot.directories.get('spare'),original=folder.getFileHandle.bind(folder);folder.files.set('state.json',Buffer.alloc(0));
+    folder.getFileHandle=async(name,options)=>{const file=await original(name,options);return {...file,createSyncAccessHandle:async()=>{const handle=await file.createSyncAccessHandle();return {...handle,truncate:handle.truncate,write(){throw Object.assign(new Error('quota'),{name:'QuotaExceededError'});}};}};};
+    assert((await w7({kind:'recover',id:'spare'})).error);folder.getFileHandle=original;const again=await w7({kind:'recover',id:'spare'});assert(!again.error,again.error);assert.equal(again.result.bytes,2);}
   // A file that held data and is gone is an error, not an empty track.
   {const goneRoot=new Directory(),w6=worker(goneRoot);await w6({kind:'start',session:{id:'lost'}});await w6(chunk('lost',[1,2]));await w6({...chunk('lost',[3]),track:'b'});await w6({kind:'finish',id:'lost'});
     const folder=goneRoot.directories.get('lost'),original=folder.getFileHandle.bind(folder);folder.files.delete('b.media');folder.getFileHandle=async(name,options)=>{if(!folder.files.has(name)&&!options?.create)throw Object.assign(new Error('missing '+name),{name:'NotFoundError'});return original(name,options);};

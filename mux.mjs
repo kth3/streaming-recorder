@@ -4,22 +4,27 @@ import {compatibleAacConfig} from './aac-config.mjs';
 // Adding an offset leaves rounding noise, so times closer than this are the same moment. Every comparison between tracks goes
 // through before(): a packet at a boundary then belongs to exactly one side.
 const tick=1e-6,before=(a,b)=>a<b-tick;
-// An audio step back larger than this is a new stretch of playback; a smaller one is an overlap to repair.
-const stepBack=0.25;
+// Media that steps back by more than this replaces what was there; a smaller step is an overlap to repair.
+const overlap=0.1;
 
-async function repairOverlappingGops(track) {
+async function repairOverlappingGops(track,shifts) {
+  let shift=0;
   // Shift whole decode-order GOPs: B-frame PTS values can precede their key packet.
   const gops=[];let gop;const coverage=[],video=track.track.type==='video';track.restarts=[];
   for await(const packet of track.sink.packets(track.first)) {
     if(packet.type==='key') {
-      if(gop&&(video?packet.timestamp<=gop.at:packet.timestamp<gop.at-stepBack))track.restarts.push(packet.sequenceNumber);
+      while(shifts[shift+1]?.[0]<=packet.sequenceNumber)shift++;
+      // An explicit offset change distinguishes even a short rewind from ordinary timestamp jitter.
+      if(gop&&(video&&packet.timestamp<=gop.at||packet.timestamp<gop.max-overlap||shift!==gop.shift&&before(packet.timestamp,gop.end)))track.restarts.push(packet.sequenceNumber);
       if(gop)gops.push(gop);
-      gop={at:packet.timestamp,sequenceNumber:packet.sequenceNumber,min:Infinity,max:-Infinity};
+      gop={shift,end:-Infinity,at:packet.timestamp,sequenceNumber:packet.sequenceNumber,min:Infinity,max:-Infinity};
     }
-    if(gop){gop.min=Math.min(gop.min,packet.timestamp);gop.max=Math.max(gop.max,packet.timestamp);}
-    // Time spans that really hold packets (a seek leaves gaps inside one version); used to pick audio versions.
-    const span=coverage.at(-1),end=packet.timestamp+(packet.duration||0);
-    if(span&&packet.timestamp<=span[1]+0.25)span[1]=Math.max(span[1],end);else coverage.push([packet.timestamp,end]);
+    if(gop){gop.end=Math.max(gop.end,packet.timestamp+(packet.duration||0));gop.min=Math.min(gop.min,packet.timestamp);gop.max=Math.max(gop.max,packet.timestamp);}
+    // Audio can switch at each packet. Video can only resume at a keyframe, so a hole inside
+    // a GOP still belongs to it if later frames depend on the key before the hole.
+    const start=video?gop.at:packet.timestamp,end=packet.timestamp+(packet.duration||0),last=coverage.at(-1);
+    if(last&&!before(last[1],start)){last[0]=Math.min(last[0],start);last[1]=Math.max(last[1],end);}
+    else coverage.push([start,end]);
   }
   if(gop)gops.push(gop);
   track.coverage=coverage;
@@ -41,15 +46,23 @@ const bytesReplacer=(key,value)=>value instanceof ArrayBuffer?Array.from(new Uin
 const configKey=entry=>JSON.stringify({codec:entry.track.codec,config:entry.config},bytesReplacer);
 
 // Players re-initialise audio (seek, ABR, re-append of the same init), which gives a track several versions.
-// Versions sharing one decoder config play as one continuous track; cutting between them would drop the video
-// from the audio switch to the next keyframe. Which version plays when is decided by schedule().
-function audioRuns(audio) {
+// Stretches sharing one decoder config play as one continuous track; cutting between them would drop the video
+// from the audio switch to the next keyframe. Which version plays when is decided by schedule(), so a config that is
+// replaced for a while and then comes back gives three runs.
+async function audioRuns(audio,order,videoEnd) {
   const runs=[];
-  for(const entry of audio){
-    const last=runs.at(-1);
-    if(last&&configKey(last)===configKey(entry)){last.entries.push(entry);last.end=Math.max(last.end,entry.end);}
-    else runs.push({track:entry.track,config:entry.config,first:entry.first,end:entry.end,entries:[entry]});
+  for(const piece of schedule(audio,order)){
+    // A gap between newer packets need not contain any packet from the older track.
+    if(before(piece.entry.first.timestamp,piece.start)){
+      const first=await packetAt(piece.entry,piece.start);
+      // A restored packet beyond this video cut belongs to the next output, not a silent repeat of this GOP.
+      if(!first||!before(first.timestamp,Math.min(piece.end,videoEnd)))continue;
+    }
+    const last=runs.at(-1),same=last&&configKey(last)===configKey(piece.entry);
+    if(same)last.pieces.push(piece);else runs.push({track:piece.entry.track,config:piece.entry.config,pieces:[piece]});
   }
+  for(const run of runs)run.entries=[...new Set(run.pieces.map(piece=>piece.entry))];
+  if(runs.length){runs[0].pieces[0].start=-Infinity;runs.at(-1).pieces.at(-1).end=Infinity;}
   return runs;
 }
 
@@ -63,7 +76,7 @@ async function keyAtOrAfter(video,time) {
 // At every moment the newest version (append order) holding packets there wins, as MSE overwrites older media with newer
 // appends. A seek back makes the newer version start earlier than an older one, so start times alone cannot decide.
 function schedule(entries,order) {
-  if(entries.length===1)return [{entry:entries[0],start:-Infinity,end:Infinity}];
+  if(entries.length===1)return [{entry:entries[0],start:entries[0].first.timestamp,end:entries[0].end}];
   const spans=entries.flatMap(entry=>(entry.coverage?.length?entry.coverage:[[entry.first.timestamp,entry.end]]).map(([start,end])=>({entry,start,end})));
   const cuts=[],pieces=[];for(const time of spans.flatMap(span=>[span.start,span.end]).sort((a,b)=>a-b))if(!cuts.length||before(cuts.at(-1),time))cuts.push(time);
   for(let i=0;i+1<cuts.length;i++){
@@ -72,7 +85,6 @@ function schedule(entries,order) {
     if(!owner)continue;
     const last=pieces.at(-1);if(last?.entry===owner&&last.end===start)last.end=end;else pieces.push({entry:owner,start,end});
   }
-  if(pieces.length){pieces[0].start=-Infinity;pieces.at(-1).end=Infinity;}
   return pieces;
 }
 async function packetAt(entry,time) {
@@ -89,8 +101,12 @@ async function openPiece(reader,index,from=-Infinity) {
   reader.next=reader.iterator?await reader.iterator.next():{done:true};await handOver(reader);
 }
 async function handOver(reader) {
-  const piece=reader.pieces[reader.piece];
-  if(reader.piece+1<reader.pieces.length&&(reader.next.done||!before(reader.next.value.timestamp,piece.end))){await reader.iterator?.return?.();await openPiece(reader,reader.piece+1);}
+  const piece=reader.pieces[reader.piece],next=reader.pieces[reader.piece+1];
+  // A replacement starting inside the first half of an audio packet leaves too little of it to play.
+  const packet=reader.next.value,trim=next&&next.start===piece.end&&next.start===next.entry.first.timestamp;
+  if(!reader.next.done&&before(packet.timestamp+(trim?packet.duration/2:0),piece.end))return;
+  await reader.iterator?.return?.();
+  if(reader.piece+1<reader.pieces.length)await openPiece(reader,reader.piece+1);else reader.next={done:true};
 }
 async function advance(reader){reader.next=await reader.iterator.next();await handOver(reader);}
 
@@ -148,7 +164,7 @@ export async function remux(blobs, openTarget, groups=[], onProgress, offsets=[]
       const open=async(sink,listed)=>{
         const first=track.type==='video'?await sink.getFirstKeyPacket({verifyKeyPackets:true}):await sink.getFirstPacket();if(!first)return null;
         const config=await track.getDecoderConfig(),entry={track,lane,sink,first,placed:shifts.length>0,config:track.type==='audio'?await compatibleAacConfig(config,first):config};
-        entry.timestampRepairs=await repairOverlappingGops(entry);
+        entry.timestampRepairs=await repairOverlappingGops(entry,shifts);
         entry.end=entry.trackEnd=listed?entry.coverage.reduce((latest,span)=>Math.max(latest,span[1]),-Infinity):await track.computeDuration();return entry;
       };
       let list=shifts.some(([,offset])=>offset)?await listPackets(stored,shifts):null;
@@ -177,10 +193,9 @@ export async function remux(blobs, openTarget, groups=[], onProgress, offsets=[]
         let previous=-Infinity;
         for(let key=video.first;key;key=await video.sink.getNextKeyPacket(key,{verifyKeyPackets:true})){
           if(!Number.isFinite(key.timestamp)||key.timestamp<=previous)throw unresolved();
-          if(previous!==-Infinity)keys.at(-1).until=key.timestamp;
-          keys.push({video,key,until:video.end});previous=key.timestamp;
+          keys.push({video,key});previous=key.timestamp;
         }
-        ownership.set(video,{windows:[],expected:0,emitted:0});
+        ownership.set(video,{windows:[],expected:0,emitted:new Set()});
       }
       keys.sort((a,b)=>a.key.timestamp-b.key.timestamp);
       const runs=[];
@@ -192,8 +207,8 @@ export async function remux(blobs, openTarget, groups=[], onProgress, offsets=[]
         if(tied.length>1&&same(tied[0],tied[1])&&(!placed||source(tied[0].video)!==source(tied[1].video)))throw unresolved();
         i=end;
         const winner=tied[0],current=runs.at(-1)?.video;
-        // An older keyframe does not interrupt a newer version that still covers everything up to the next one.
-        if(placed&&current&&order(current)>order(winner.video)&&current.coverage.some(([start,stop])=>!before(winner.key.timestamp,start)&&!before(stop,winner.until)))continue;
+        // An older keyframe does not interrupt a newer version: the player dropped it, and the frames that need it.
+        if(placed&&current&&order(current)>order(winner.video)&&current.coverage.some(([start,stop])=>!before(winner.key.timestamp,start)&&before(winner.key.timestamp,stop)))continue;
         if(current!==winner.video)runs.push(winner);
       }
       for(const [index,{video,key}] of runs.entries()){
@@ -215,28 +230,35 @@ export async function remux(blobs, openTarget, groups=[], onProgress, offsets=[]
       const related=relatedAudio(video);let audio=audioDuring(video).sort((a,b)=>a.first.timestamp-b.first.timestamp);
       // A short stretch between two seeks may hold no audio; it stays in the file, silent, as long as others have theirs.
       if(!audio.length&&segments.some(other=>groupOf(other)===groupOf(video)&&audioDuring(other).length))audio=related.slice(0,1);
-      if(audio.length>1){
-        if(new Set(audio.map(source)).size!==1)throw new Error('겹치는 음성 트랙을 자동 선택할 수 없음. 원본 데이터를 보존함.');
-      }
+      // SourceBuffers that follow each other continue one track; which of two that play at once was heard is not known.
+      const together=(a,b)=>a.lane===b.lane&&source(a)!==source(b)&&a.coverage.some(([start,end])=>b.coverage.some(([from,to])=>before(Math.max(start,from)+overlap,Math.min(end,to))));
+      if(audio.some(a=>audio.some(b=>together(a,b))))throw new Error('겹치는 음성 트랙을 자동 선택할 수 없음. 원본 데이터를 보존함.');
       if(related.length&&!audio.length)throw new Error('영상에 대응하는 음성 구간이 없음. 원본 데이터를 보존함.');
       // Several audio tracks inside one file (languages) play side by side, so each position becomes its own output track;
       // only the same position of another version replaces it.
       const lanes=[];
       for(const entry of audio)(lanes[entry.lane]??=[]).push(entry);
       if(!audio.length)jobs.push({video,audio:[]});
-      // Only a decoder-config change needs a new output; it starts at a keyframe, and the previous part keeps
-      // the video up to that keyframe so no frame is dropped at the audio switch.
+      // Only a decoder-config change needs a new output, which has to start at a keyframe. A key up to 0.1 s before the switch
+      // ends the previous video, but its audio continues to the actual switch. Otherwise the previous part runs up to the switch
+      // and the new one repeats the video from the last keyframe before it, so neither side loses anything.
       const plans=[];
-      // AAC frames do not line up with keyframes; a key up to 0.1 s before the switch is used rather than waiting a whole GOP.
       for(const entries of lanes.filter(Boolean)){
         const plan=[];
-        for(const [i,run] of audioRuns(entries).entries()){const key=i?await keyAtOrAfter(video,Math.max(video.first.timestamp,run.first.timestamp-0.1)):video.first;if(key)plan.push({run,key});}
-        plans.push(plan);
+        for(const run of await audioRuns(entries,order,video.end)){
+          const at=run.pieces[0].start;
+          if(!plan.length||!before(video.first.timestamp,at)){plan.splice(0,Infinity,{run,at:video.first.timestamp,key:video.first});continue;}
+          if(!before(at,video.end))break;
+          const near=await keyAtOrAfter(video,Math.max(video.first.timestamp,at-0.1));
+          if(near&&before(plan.at(-1).at,near.timestamp)&&!before(at,near.timestamp))plan.push({run,at:near.timestamp,key:near,switchAt:at});
+          else plan.push({run,at,key:await video.sink.getKeyPacket(at,{verifyKeyPackets:true})});
+        }
+        if(plan.length)plans.push(plan);
       }
-      const cuts=[...new Map(plans.flat().map(({key})=>[key.timestamp,key])).values()].sort((a,b)=>a.timestamp-b.timestamp);
-      for(const [i,first] of cuts.entries()){
-        const end=cuts[i+1]?.timestamp??video.end;
-        if(first.timestamp<end)jobs.push({video:{...video,first,end},audio:plans.map(plan=>plan.findLast(({key})=>key.timestamp<=first.timestamp).run)});
+      const cuts=[...new Map(plans.flat().map(cut=>[cut.at,cut])).values()].sort((a,b)=>a.at-b.at);
+      for(const [i,{at,key}] of cuts.entries()){
+        const end=cuts[i+1]?.at??video.end;
+        if(at<end)jobs.push({video:{...video,first:key,end},audio:plans.map(plan=>{const run=plan.findLast(cut=>cut.at<=at).run;return {...run,audioEnd:plan.find(cut=>cut.at===end)?.switchAt??end};})});
       }
     }
     const signature=job=>JSON.stringify([job.video,...job.audio].map(t=>({codec:t.track.codec,config:t.config})),bytesReplacer);
@@ -257,7 +279,7 @@ export async function remux(blobs, openTarget, groups=[], onProgress, offsets=[]
     for(const {video,audio} of batch.jobs) {
       const readers=[];
       for(const [trackIndex,entry] of [video,...audio].entries()) {
-        const reader={pieces:entry.entries?schedule(entry.entries,order):[{entry,start:-Infinity,end:Infinity}],source:packetSources[trackIndex],initial:true};
+        const reader={end:entry.audioEnd??video.end,pieces:entry.pieces||[{entry,start:-Infinity,end:Infinity}],source:packetSources[trackIndex],initial:true};
         if(entry.track.type==='audio'){
           const from=video.first.timestamp-(video.partitioned?video.audioPreroll:0.05);
           let index=0;while(index+1<reader.pieces.length&&!before(from,reader.pieces[index+1].start))index++;
@@ -270,10 +292,10 @@ export async function remux(blobs, openTarget, groups=[], onProgress, offsets=[]
       let end=offset;
       while(readers.some(r=>!r.next.done)) {
         const ready=readers.filter(r=>!r.next.done).sort((a,b)=>a.next.value.timestamp-b.next.value.timestamp),r=ready[0],p=r.next.value;
-        if((video.partitioned||video.end<video.trackEnd)&&!before(p.timestamp,video.end)){r.next={done:true};continue;}
+        if((video.partitioned||video.end<video.trackEnd)&&!before(p.timestamp,r.end)){r.next={done:true};continue;}
         const timestamp=repairedTimestamp(r,p)-base+offset;
         await r.source.add(p.clone({timestamp}),r.initial?{decoderConfig:r.entry.config}:undefined);
-        if(r.entry.owner)ownership.get(r.entry.owner).emitted++;
+        if(r.entry.owner)ownership.get(r.entry.owner).emitted.add(p.sequenceNumber);
         end=Math.max(end,timestamp+p.duration);r.initial=false;packets++;if(r===readers[0])report(Math.min(span({video}),p.timestamp-video.first.timestamp));await advance(r);
       }
       // Audio packets can straddle a switch; their tails must not delay the next video.
@@ -285,7 +307,7 @@ export async function remux(blobs, openTarget, groups=[], onProgress, offsets=[]
     const timestampRepairs=[...repairMap.values()];
     outputs.push({name:target.name,format,packets,trimmedStart:batch.jobs[0].video.first.timestamp,timestampRepairs});
     }
-    for(const counts of ownership.values())if(counts.emitted!==counts.expected)throw unresolved();
+    for(const counts of ownership.values())if(counts.emitted.size!==counts.expected)throw unresolved();
     return outputs;
   } finally {for(const input of inputs)input.dispose();}
 }

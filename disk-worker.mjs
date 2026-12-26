@@ -2,10 +2,12 @@ import {remux} from './mux.mjs';
 import {recordingName} from './filename.mjs';
 import {inventory,cleanupSaved} from './storage-cleanup.mjs';
 let root,folder,record,progress=null,handles=new Map(),lastJournalAt=0,lastJournalBytes=0;
-// Rewriting a file empties it first, and on a full disk the new text may not fit. The spare copy is written before state.json is
-// touched, so one of the two is always complete.
+// Rewriting a file empties it first, and on a full disk the new text may not fit. The copy that is not needed is written first:
+// the spare one, or state.json itself when an earlier write left it cut off. So one of the two is always complete.
 async function writeState(targetFolder,targetRecord) {
-  const text=JSON.stringify(targetRecord);for(const name of ['state.next.json','state.json'])await rewrite(targetFolder,name,text);
+  const text=JSON.stringify(targetRecord),names=['state.next.json','state.json'];
+  try{JSON.parse(await (await (await targetFolder.getFileHandle('state.json')).getFile()).text());}catch{names.reverse();}
+  for(const name of names)await rewrite(targetFolder,name,text);
 }
 async function readState(target) {
   const read=async name=>(await (await target.getFileHandle(name)).getFile()).text();
